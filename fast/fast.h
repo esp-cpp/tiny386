@@ -22,6 +22,9 @@ typedef u16 __attribute__((may_alias)) u16a;
 typedef u32 __attribute__((may_alias)) u32a;
 #endif
 
+/* the guest's RAM, in bytes (i386.c keeps its last address) */
+#define FAST_RAM_SIZE(cpu) ((uword) (cpu)->phys_mem_last + 1)
+
 /* ---- TLB: linear page -> host address of RAM */
 #define FTLB_N 1024
 struct ftlb_entry {
@@ -84,7 +87,7 @@ static noinline u8 *ftlb_miss(CPUI386 *cpu, uword lin, int size, int write)
 	} else {
 		paddr = pg << 12;
 	}
-	if (in_iomem(paddr) || paddr >= (uword) cpu->phys_mem_size)
+	if (in_iomem(paddr) || paddr >= FAST_RAM_SIZE(cpu))
 		return NULL;
 	uintptr_t delta = (uintptr_t) cpu->phys_mem + paddr - (pg << 12);
 	if (e->delta != delta || e->rtag != pg)
@@ -306,7 +309,7 @@ static noinline bool fast_window(CPUI386 *cpu, uword eip, struct fast_win *w)
 			host = (u8 *) (uintptr_t) (lin + e->delta);
 		else if (!(host = ftlb_miss(cpu, lin, 1, 0)))
 			return false;
-		if ((uword) (host - cpu->phys_mem) >= (uword) cpu->phys_mem_size)
+		if ((uword) (host - cpu->phys_mem) >= FAST_RAM_SIZE(cpu))
 			return false;
 		start = host - (lin & 0xfff);
 		size = 4096;
@@ -315,9 +318,9 @@ static noinline bool fast_window(CPUI386 *cpu, uword eip, struct fast_win *w)
 		if (lin < 0xa0000) {
 			b0 = 0;
 			b1 = 0xa0000;
-		} else if (lin >= 0xc0000 && lin < (uword) cpu->phys_mem_size) {
+		} else if (lin >= 0xc0000 && lin < FAST_RAM_SIZE(cpu)) {
 			b0 = 0xc0000;
-			b1 = cpu->phys_mem_size;
+			b1 = FAST_RAM_SIZE(cpu);
 		} else {
 			return false;
 		}
