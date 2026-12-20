@@ -57,6 +57,7 @@ static u32 *jit_code, *jit_free, *jit_exit;   /* the code, its free part, the sh
 static u32 *jit_slow[2][2];   /* the shared jumps (jit_slow_stub), by code16 and a 16-bit stack */
 static u32 *jit_first;        /* the first block's code (after the shared parts) */
 static u32 *jit_entry;        /* the shared entry (jit_enter's call: the frame, the registers, the block's code) */
+static u32 *jit_access[2][3]; /* the shared TLB lookups (jit_access_stub), by store and size 1 2 4 */
 /* jit_gen (fast_pd.h): +1 when all code goes (pd_flush too); a block's code is valid while its jit_gen is it */
 static bool jit_failed;
 
@@ -237,11 +238,9 @@ struct jit_ctx {
 	struct jit_pf pf;      /* pending in registers */
 	int cc_op;             /* cc.op and cc.mask in CPUI386 (-1: unknown) */
 	int cc_mask;
-	/* out of the way, after the block's code (jit_cold_flush): the checks of stores the TLB's jtag didn't have,
-	 * the exits (a branch to the one for the uop and flags), the jumps' shared part (li, la, jal) */
+	/* out of the way, after the block's code (jit_cold_flush): the exits (a branch to the one for the uop and
+	 * flags), the jumps' shared part (li, la, jal) */
 #define JIT_COLD_MOST 96
-	struct { u32 *br, *back; u8 d; struct jit_xstate x; } cold[JIT_COLD_MOST];
-	int ncold;
 	struct { u32 *br; u8 f3, a, b; struct jit_xstate x; } xbr[JIT_COLD_MOST];
 	int nx;
 	struct { u32 *br; u8 f3, a, b, item; } jbr[JIT_COLD_MOST];
@@ -665,8 +664,60 @@ static int jit_ea(struct jit_ctx *c, const struct pd_uop *u, int d)
 #define JIT_FLAT 0x80
 #define JIT_FLAT_SEGS ((1 << SEG_ES) | (1 << SEG_SS) | (1 << SEG_DS))
 
-/* host address of a guest access (segment sg, offset in off) into d, as PD_PTR: through the TLB, or an exit.
- * A store checks jtag (a page without blocks' code), or the lines with code (jit_cold_flush) */
+/* The shared TLB lookup for an access of size bytes (1 2 4; store: wr), from t0's jal (its link): t5 the
+ * linear address in; t3 0 and t4 the host address out (PD_PTR), or t3 not 0: the handler does the access.
+ * A store's page needs jtag (no blocks' code there), else wtag and a line without code (PD_WROTE): a page
+ * without any gets jtag. Takes t1 t2 t3 t4 t5 t6. */
+static u32 *jit_access_stub(struct jit_buf *jb, bool wr, int size)
+{
+	u32 *const stub = jb->p;
+	SRLI(R_T2, R_T5, 12);
+	ANDI(R_T2, R_T2, FTLB_N - 1);
+	SLLI(R_T2, R_T2, 4);
+	ADD(R_T2, R_T2, R_S1);                   /* t2: the TLB entry */
+	LW(R_T3, R_T2, wr ? (int) offsetof(struct ftlb_entry, jtag) : (int) offsetof(struct ftlb_entry, rtag));
+	LW(R_T1, R_T2, (int) offsetof(struct ftlb_entry, delta));
+	if (size > 1) { ADDI(R_T6, R_T5, size - 1); SRLI(R_T6, R_T6, 12); }
+	else SRLI(R_T6, R_T5, 12);               /* t6: the page of its last byte */
+	SUB(R_T3, R_T3, R_T6);
+	ADD(R_T4, R_T5, R_T1);
+	if (!wr) {
+		JALR(R_ZERO, R_T0, 0);
+		return stub;
+	}
+	struct jit_fixes f = { .n = 0 }, ok = { .n = 0 }, lines = { .n = 0 };
+	jfix_branch(jb, &f, BNE, R_T3, R_ZERO);
+	JALR(R_ZERO, R_T0, 0);
+	/* not jtag: wtag (else a miss: t3 not 0), then the lines with code */
+	jfix_bind(jb, &f);
+	LW(R_T3, R_T2, (int) offsetof(struct ftlb_entry, wtag));
+	SUB(R_T3, R_T3, R_T6);
+	jfix_branch(jb, &f, BNE, R_T3, R_ZERO);
+	LW(R_T1, R_S0, OFF(phys_mem));
+	SUB(R_T1, R_T4, R_T1);                   /* t1: the RAM address */
+	jit_lw_abs(jb, R_T3, &pd_ram);
+	jfix_branch(jb, &ok, BGEU, R_T1, R_T3);  /* past the RAM the lines cover: no code */
+	SRLI(R_T3, R_T1, 12);
+	SLLI(R_T3, R_T3, 2);
+	jit_lw_abs(jb, R_T5, &pd_codeln);
+	ADD(R_T3, R_T3, R_T5);
+	LW(R_T3, R_T3, 0);                       /* the page's lines with code */
+	jfix_branch(jb, &lines, BNE, R_T3, R_ZERO);
+	SW(R_T6, R_T2, (int) offsetof(struct ftlb_entry, jtag));   /* none: the page's stores go straight on */
+	jfix_bind(jb, &ok);
+	ADDI(R_T3, R_ZERO, 0);
+	jfix_bind(jb, &f);
+	JALR(R_ZERO, R_T0, 0);
+	jfix_bind(jb, &lines);
+	SRLI(R_T1, R_T1, 7);
+	SRL(R_T3, R_T3, R_T1);                   /* (shifts by the low 5 bits: the line in its page) */
+	ANDI(R_T3, R_T3, 1);
+	JALR(R_ZERO, R_T0, 0);
+	return stub;
+}
+
+/* host address of a guest access (segment sg, offset in off) into d, as PD_PTR: the shared lookup, or an exit
+ * (t0 to t6 taken) */
 static void jit_ptr(struct jit_ctx *c, int d, int sg, int off, int size, bool wr)
 {
 	struct jit_buf *jb = &c->b;
@@ -678,27 +729,10 @@ static void jit_ptr(struct jit_ctx *c, int d, int sg, int off, int size, bool wr
 		LW(R_T4, R_S0, OFF(seg[sg].base));
 		ADD(R_T5, R_T4, off);                /* t5: linear */
 	}
-	SRLI(R_T4, R_T5, 12);
-	ANDI(R_T4, R_T4, FTLB_N - 1);
-	SLLI(R_T4, R_T4, 4);
-	ADD(R_T4, R_T4, R_S1);                   /* t4: the TLB entry */
-	LW(R_T3, R_T4, wr ? (int) offsetof(struct ftlb_entry, jtag) : (int) offsetof(struct ftlb_entry, rtag));
-	LW(d, R_T4, (int) offsetof(struct ftlb_entry, delta));   /* (early: no wait for it below) */
-	if (size > 1) { ADDI(R_T6, R_T5, size - 1); SRLI(R_T6, R_T6, 12); }
-	else SRLI(R_T6, R_T5, 12);
-	if (!wr) {
-		jit_exit_if(c, BNE, R_T3, R_T6);     /* the page of its last byte */
-	} else if (c->ncold < JIT_COLD_MOST && jb->p < jb->end) {
-		/* a store: jtag has pages without blocks' code; others (or not yet) after the block's code */
-		c->cold[c->ncold].br = jb->p;
-		c->cold[c->ncold].x = jit_xnow(c);
-		c->cold[c->ncold].d = d;
-		je(jb, 0);
-	} else {
-		jb->full = true;
-	}
-	ADD(d, R_T5, d);
-	if (wr && !jb->full) c->cold[c->ncold++].back = jb->p;
+	const u32 *stub = jit_access[wr][size == 1 ? 0 : size == 2 ? 1 : 2];
+	je(jb, rv_jal(R_T0, (int) ((uintptr_t) stub - (uintptr_t) jb->p)));
+	jit_exit_if(c, BNE, R_T3, R_ZERO);
+	if (d != R_T4) MV(d, R_T4);
 }
 
 /* the exit for an uop's state x: the flags into cc, a0 = its k */
@@ -714,61 +748,14 @@ static bool jit_xsame(const struct jit_xstate *a, const struct jit_xstate *b)
 		a->pf.op == b->pf.op && a->pf.mask == b->pf.mask && a->cc_op == b->cc_op && a->cc_mask == b->cc_mask));
 }
 
-/* After the block's code (or with a jump over them when the branches to them would be too far):
- *  - the stores jtag didn't have (jit_ptr): wtag's, as PD_PTR and PD_WROTE check them; a page without blocks'
- *    code gets jtag (then stores there go straight on); a line with some, a miss: back to the handlers;
- *  - the jumps' shared parts;
- *  - the exits, one for each uop and flags' state. */
+/* After the block's code (or with a jump over them when the branches to them would be too far): the jumps'
+ * shared parts, the exits (one for each uop and flags' state) */
 static void jit_cold_flush(struct jit_ctx *c, bool over)
 {
 	struct jit_buf *jb = &c->b;
-	if (!c->ncold && !c->nx && !c->nj) return;
+	if (!c->nx && !c->nj) return;
 	u32 *jump = NULL;
 	if (over) { jump = jb->p; je(jb, 0); }
-	for (int i = 0; i < c->ncold; i++) {
-		const int d = c->cold[i].d;
-		const int at = (int) ((uintptr_t) jb->p - (uintptr_t) c->cold[i].br);
-		if (at >= 4096) { jb->full = true; break; }
-		if (!jb->full) *c->cold[i].br = rv_b(BNE, R_T3, R_T6, at);
-		/* (the exits here: the state at the store's check) */
-		const int k0 = c->k;
-		const struct jit_pf pf0 = c->pf;
-		const int op0 = c->cc_op, mask0 = c->cc_mask;
-		c->k = c->cold[i].x.k;
-		c->pf = c->cold[i].x.pf;
-		c->cc_op = c->cold[i].x.cc_op;
-		c->cc_mask = c->cold[i].x.cc_mask;
-		LW(R_T3, R_T4, (int) offsetof(struct ftlb_entry, wtag));
-		jit_exit_if(c, BNE, R_T3, R_T6);
-		LW(R_T3, R_T4, (int) offsetof(struct ftlb_entry, delta));
-		ADD(d, R_T5, R_T3);                  /* (t5 free from here) */
-		LW(R_T5, R_S0, OFF(phys_mem));
-		SUB(R_T3, d, R_T5);                  /* RAM address */
-		struct jit_fixes f = { .n = 0 };
-		jit_lw_abs(jb, R_T5, &pd_ram);
-		jfix_branch(jb, &f, BGEU, R_T3, R_T5);   /* past the RAM the lines cover: no code */
-		SRLI(R_T3, R_T3, 12);
-		SLLI(R_T3, R_T3, 2);
-		jit_lw_abs(jb, R_T5, &pd_codeln);
-		ADD(R_T3, R_T3, R_T5);
-		LW(R_T3, R_T3, 0);                   /* the page's lines with code */
-		je(jb, rv_b(BNE, R_T3, R_ZERO, 12));
-		SW(R_T6, R_T4, (int) offsetof(struct ftlb_entry, jtag));   /* none: the page's stores go straight on */
-		jfix_branch(jb, &f, BEQ, R_ZERO, R_ZERO);
-		LW(R_T5, R_S0, OFF(phys_mem));
-		SUB(R_T6, d, R_T5);
-		SRLI(R_T6, R_T6, 7);
-		SRL(R_T3, R_T3, R_T6);               /* (shifts by the low 5 bits: the line in its page) */
-		ANDI(R_T3, R_T3, 1);
-		jit_exit_if(c, BNE, R_T3, R_ZERO);
-		jfix_bind(jb, &f);
-		je(jb, rv_jal(R_ZERO, (int) ((uintptr_t) c->cold[i].back - (uintptr_t) jb->p)));
-		c->k = k0;
-		c->pf = pf0;
-		c->cc_op = op0;
-		c->cc_mask = mask0;
-	}
-	c->ncold = 0;
 	/* the jumps' shared parts, each for its branches */
 	for (int i = 0; i < c->nji; i++) {
 		u32 *const at = jb->p;
@@ -1538,7 +1525,7 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 	case PD_setcc_r: case PD_setcc_m:
 		jit_cond(c, u->i & 15);                 /* t0: 0 or 1 (before the access: the helper takes a2) */
 		if (hi == PD_setcc_r) jit_st_reg(c, R_T0, 1, u->rm);
-		else { jit_mem(c, u, R_A2, 1, true); SB(R_T0, R_A2, 0); }
+		else { MV(R_A0, R_T0); jit_mem(c, u, R_A2, 1, true); SB(R_A0, R_A2, 0); }
 		return true;
 	case PD_clc: case PD_stc:
 		jit_mask_clear(c, CF);
@@ -1670,6 +1657,8 @@ static bool jit_shared(void)
 	JALR(R_ZERO, R_A2, 0);
 	for (int k16 = 0; k16 < 2; k16++)
 		for (int s16 = 0; s16 < 2; s16++) jit_slow[k16][s16] = jit_slow_stub(jb, k16, s16);
+	for (int w = 0; w < 2; w++)
+		for (int z = 0; z < 3; z++) jit_access[w][z] = jit_access_stub(jb, w, 1 << z);
 	if (eb.full) return false;
 	jit_code_sync(jit_code, (eb.p - jit_code) * 4);
 	jit_first = jit_free = eb.p;
@@ -1724,8 +1713,7 @@ static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintpt
 		}
 		done = k + 1;
 		/* (the cold parts before their branches would be too far) */
-		const u32 *oldest = c.ncold ? c.cold[0].br : NULL;
-		if (c.nx && (!oldest || c.xbr[0].br < oldest)) oldest = c.xbr[0].br;
+		const u32 *oldest = c.nx ? c.xbr[0].br : NULL;
 		if (c.nj && (!oldest || c.jbr[0].br < oldest)) oldest = c.jbr[0].br;
 		if (oldest && (uintptr_t) jb->p - (uintptr_t) oldest > 1024) jit_cold_flush(&c, !c.dead);
 	}
