@@ -63,6 +63,22 @@ static void ftlb_flush(CPUI386 *cpu)
 	ftlb = ftlb_for(cpu);
 }
 
+/* The VGA's linear frame buffer is plain memory (the platform's: fast_lfb_map): its pages go in the TLB as
+ * RAM's do, not through the MMIO callbacks. Its writes then aren't seen one by one: a write after
+ * fast_lfb_rearm() (the TLB then empty) sets *dirty, and the platform rearms after each frame it draws. */
+static uword fast_lfb_paddr = -1, fast_lfb_size;
+static u8 *fast_lfb_host;
+static volatile int *fast_lfb_dirty;
+void fast_lfb_map(uint32_t paddr, uint32_t size, void *host, volatile int *dirty)
+{
+	fast_lfb_paddr = host ? paddr : (uword) -1;
+	fast_lfb_size = host ? size : 0;
+	fast_lfb_host = host;
+	fast_lfb_dirty = dirty;
+	ftlb_cr0 = -1;   /* (its pages as MMIO in no entry: they weren't in any) */
+}
+void fast_lfb_rearm(void) { ftlb_cr0 = -1; }   /* (another thread's: fast_exec flushes at its next start) */
+
 /* flushed with tiny386's TLB (tlb_gen), when paging or CR3 changes, or for another CPU (cpui386_step) */
 static inline void ftlb_check(CPUI386 *cpu)
 {
@@ -87,6 +103,18 @@ static noinline u8 *ftlb_miss(CPUI386 *cpu, uword lin, int size, int write)
 		paddr &= ~0xfff;
 	} else {
 		paddr = pg << 12;
+	}
+	if (paddr - fast_lfb_paddr < fast_lfb_size) {   /* the frame buffer: never code (jtag) */
+		uintptr_t delta = (uintptr_t) fast_lfb_host + (paddr - fast_lfb_paddr) - (pg << 12);
+		if (e->delta != delta || e->rtag != pg)
+			e->wtag = e->jtag = -1;
+		e->delta = delta;
+		e->rtag = pg;
+		if (write) {
+			e->wtag = e->jtag = pg;
+			*fast_lfb_dirty = 1;
+		}
+		return (u8 *) (uintptr_t) (lin + delta);
 	}
 	if (in_iomem(paddr) || paddr >= FAST_RAM_SIZE(cpu))
 		return NULL;

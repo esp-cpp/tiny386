@@ -21,20 +21,25 @@
  * s10 s11, EBP ESI EDI in ra a6 a7 (kept over helpers); pending flags src1 src2 dst in a5 a4 a3; t0-t6,
  * a0-a2 scratch. Helpers (C) get a0 = cpu.
  *
- * The platform provides the memory: jit_code_alloc(bytes) (writable and executable at the same address, or
- * NULL: no recompiler) and jit_code_sync(code, bytes) after writing code there.
+ * The platform provides the memory: jit_code_alloc(&bytes) (writable and executable at the same address, or
+ * NULL: no recompiler; asked for JIT_CODE_SIZE bytes, it may give less and says how many) and
+ * jit_code_sync(code, bytes) after writing code there.
  */
 
 #include <stddef.h>
 
-void *jit_code_alloc(size_t bytes);
+void *jit_code_alloc(size_t *bytes);
 void jit_code_sync(void *code, size_t bytes);
 
 #ifndef JIT_HOT
 #define JIT_HOT 8                  /* runs of a block before it is compiled */
 #endif
 #ifndef JIT_CODE_SIZE
-#define JIT_CODE_SIZE (512 << 10)  /* memory for code; when full, all goes */
+#define JIT_CODE_SIZE (512 << 10)  /* memory for code asked for (jit_code_alloc: jit_code_bytes); when full, all goes */
+#endif
+#define JIT_CODE_MOST (1 << 20)    /* at most: all code jumps to the shared parts at its start with jal (1 MB away) */
+#if JIT_CODE_SIZE > JIT_CODE_MOST
+#error "JIT_CODE_SIZE: jal reaches 1 MB"
 #endif
 #define JIT_BLOCK_MOST (16 << 10)  /* code for one block at most */
 
@@ -54,6 +59,7 @@ struct jit_run {
 #define RUN(f) ((int) offsetof(struct jit_run, f))
 
 static u32 *jit_code, *jit_free, *jit_exit;   /* the code, its free part, the shared exit */
+static size_t jit_code_bytes;                 /* the code's memory (jit_code_alloc's) */
 static u32 *jit_slow[2][2];   /* the shared jumps (jit_slow_stub), by code16 and a 16-bit stack */
 static u32 *jit_first;        /* the first block's code (after the shared parts) */
 static u32 *jit_entry;        /* the shared entry (jit_enter's call: the frame, the registers, the block's code) */
@@ -66,9 +72,10 @@ struct jit_stats {
 	unsigned long blocks, uops, bytes;   /* compiled */
 	unsigned long calls, ran;            /* the code run from fast_exec, the uops it ran */
 	unsigned long flushes;
+	unsigned long pd_flushes;            /* the pre-decoded blocks' (fast_pd.h's pd_flush, after the first) */
 };
 static struct jit_stats jit_st;
-const struct jit_stats *jit_stats(void) { return &jit_st; }
+const struct jit_stats *jit_stats(void) { jit_st.pd_flushes = pd_gen ? pd_gen - 1 : 0; return &jit_st; }
 u32 *jit_dump_end(void) { return jit_free; }
 
 /* ---- RV32 encoding */
@@ -1737,10 +1744,12 @@ static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintpt
 	bk->jit_done |= 1 << sp16;
 	if (jit_failed) return;
 	if (!jit_code) {
-		jit_code = jit_code_alloc(JIT_CODE_SIZE);
-		if (!jit_code || !jit_shared()) { jit_failed = true; return; }
+		jit_code_bytes = JIT_CODE_SIZE;
+		jit_code = jit_code_alloc(&jit_code_bytes);
+		if (jit_code_bytes > JIT_CODE_MOST) jit_code_bytes = JIT_CODE_MOST;
+		if (!jit_code || jit_code_bytes < 4 * JIT_BLOCK_MOST || !jit_shared()) { jit_failed = true; return; }
 	}
-	if (jit_free + JIT_BLOCK_MOST / 4 > jit_code + JIT_CODE_SIZE / 4) {
+	if (jit_free + JIT_BLOCK_MOST / 4 > jit_code + jit_code_bytes / 4) {
 		/* full: all code goes (the shared parts stay); pd_ep too (a block's code is current while its ep is) */
 		jit_free = jit_first;
 		jit_gen++;
@@ -1750,8 +1759,13 @@ static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintpt
 		bk->jit_done = 1 << sp16;
 		bk->jit_segs = 0;
 	}
-	static struct jit_ctx c, keep;   /* (big: the cold parts' lists) */
-	memset(&c, 0, sizeof(c));
+	/* (c is big with the cold parts' lists; an uop only adds to them, and only between uops does jit_cold_flush
+	 * change them: so the state before an uop is the scalars before the lists, and the lists' lengths) */
+#define JIT_CTX_HEAD offsetof(struct jit_ctx, xbr)
+	static struct jit_ctx c;
+	struct { u8 head[JIT_CTX_HEAD]; int nx, nj, nji; } keep;
+	memset(&c, 0, JIT_CTX_HEAD);
+	c.nx = c.nj = c.nji = 0;
 	c.b.p = jit_free;
 	c.b.end = jit_free + JIT_BLOCK_MOST / 4;
 	c.cpu = cpu;
@@ -1770,9 +1784,15 @@ static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintpt
 		const struct pd_uop *u = &bk->u[k];
 		c.k = k;
 		u32 *mark = jb->p;
-		keep = c;
+		memcpy(keep.head, &c, JIT_CTX_HEAD);
+		keep.nx = c.nx;
+		keep.nj = c.nj;
+		keep.nji = c.nji;
 		if (!jit_uop(&c, u, jit_index(u->h))) {
-			c = keep;
+			memcpy(&c, keep.head, JIT_CTX_HEAD);
+			c.nx = keep.nx;
+			c.nj = keep.nj;
+			c.nji = keep.nji;
 			jb->p = mark;
 			break;
 		}

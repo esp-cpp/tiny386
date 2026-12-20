@@ -218,5 +218,5 @@ int main(void) {
 }
 
 
-void *jit_code_alloc(size_t bytes) { return bytes <= sizeof(jit_mem) ? jit_mem : NULL; }
+void *jit_code_alloc(size_t *bytes) { if (*bytes > sizeof(jit_mem)) *bytes = sizeof(jit_mem); return jit_mem; }
 void jit_code_sync(void *code, size_t bytes) { __asm__ volatile("fence.i" ::: "memory"); }

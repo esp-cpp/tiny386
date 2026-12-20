@@ -629,6 +629,9 @@ static void set_irq(void *o, int irq, int level)
 	return i8259_set_irq(s, irq, level);
 }
 
+#ifdef USE_FAST
+void fast_lfb_map(uint32_t paddr, uint32_t size, void *host, volatile int *dirty);   /* fast/fast.h */
+#endif
 static void set_pci_vga_bar(void *opaque, int bar_num, uint32_t addr, bool enabled)
 {
 	PC *pc = opaque;
@@ -636,6 +639,10 @@ static void set_pci_vga_bar(void *opaque, int bar_num, uint32_t addr, bool enabl
 		pc->pci_vga_ram_addr = addr;
 	else
 		pc->pci_vga_ram_addr = -1;
+#ifdef USE_FAST
+	/* (the CPU's fast path takes the frame buffer as memory; a write marks the frame dirty, per frame) */
+	fast_lfb_map(addr, pc->vga_mem_size, enabled ? pc->vga_mem : NULL, &pc->vga_dirty);
+#endif
 
 	if (enabled)
 		cpu_register_mem(pc->cpu, 2, addr, pc->vga_mem_size,
