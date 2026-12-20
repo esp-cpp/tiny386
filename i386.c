@@ -73,12 +73,12 @@ struct CPUI386 {
 	} ifetch;
 
 	struct {
-		int op;
+		u16 op;          /* (op, mask: one word, for a front end storing both at once) */
+		u16 mask;
 		uword dst;
 		uword dst2;
 		uword src1;
 		uword src2;
-		uword mask;
 	} cc;
 
 	struct {

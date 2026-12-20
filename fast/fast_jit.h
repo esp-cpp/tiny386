@@ -253,6 +253,25 @@ struct jit_ctx {
 /* ---- the lazy flags */
 #define OFF(f) ((int) offsetof(CPUI386, f))
 
+/* cc.op := op, cc.mask := mask (-1: as they are); a word for both (op, mask: its halves) when both change */
+static void jit_cc_store(struct jit_ctx *c, int op, int mask, int op_all, int mask_all)
+{
+	struct jit_buf *jb = &c->b;
+	_Static_assert(offsetof(CPUI386, cc.mask) == offsetof(CPUI386, cc.op) + 2, "cc.op, cc.mask: one word");
+	if (op >= 0 && mask >= 0) {
+		jit_li(jb, R_T6, (u32) op | (u32) mask << 16);
+		SW(R_T6, R_S0, OFF(cc.op));
+	} else if (op >= 0) {
+		jit_li(jb, R_T6, op);
+		SH(R_T6, R_S0, OFF(cc.op));
+	} else if (mask >= 0) {
+		jit_li(jb, R_T6, mask);
+		SH(R_T6, R_S0, OFF(cc.mask));
+	}
+	(void) op_all;
+	(void) mask_all;
+}
+
 /* pending flags pf into CPUI386's cc (op and mask unless they are known there already) */
 static void jit_store_pf(struct jit_ctx *c, const struct jit_pf *pf, int cc_op, int cc_mask)
 {
@@ -261,8 +280,7 @@ static void jit_store_pf(struct jit_ctx *c, const struct jit_pf *pf, int cc_op, 
 	if (pf->has & PF_SRC1) SW(P_SRC1, R_S0, OFF(cc.src1));
 	if (pf->has & PF_SRC2) SW(P_SRC2, R_S0, OFF(cc.src2));
 	if (pf->has & PF_DST) SW(P_DST, R_S0, OFF(cc.dst));
-	if (pf->op != cc_op) { jit_li(jb, R_T6, pf->op); SW(R_T6, R_S0, OFF(cc.op)); }
-	if (pf->mask != cc_mask) { jit_li(jb, R_T6, pf->mask); SW(R_T6, R_S0, OFF(cc.mask)); }
+	jit_cc_store(c, pf->op != cc_op ? pf->op : -1, pf->mask != cc_mask ? pf->mask : -1, pf->op, pf->mask);
 }
 
 /* the pending flags into cc: from here on they are there */
@@ -476,18 +494,18 @@ static void jit_jump_to(struct jit_ctx *c, int m, struct pd_block *const *lk, co
 		}
 		return;
 	}
-	jit_jump_if(c, i, BLT, R_S6, R_ZERO);
+	/* (the slot always has a block, pd_nolink at least: its fields loaded at once) */
 	jit_lw_abs(jb, R_T0, lk);
-	jit_jump_if(c, i, BEQ, R_T0, R_ZERO);
-	LW(R_T2, R_T0, (int) offsetof(struct pd_block, ep));
-	jit_jump_if(c, i, BNE, R_T2, R_S7);
+	jit_jump_if(c, i, BLT, R_S6, R_ZERO);
+	LW(R_T1, R_T0, (int) offsetof(struct pd_block, ep));
 	LBU(R_T2, R_T0, (int) offsetof(struct pd_block, jit_segs));
+	LW(R_T3, R_T0, (int) offsetof(struct pd_block, jit) + 4 * c->sp16);
+	jit_jump_if(c, i, BNE, R_T1, R_S7);
 	AND(R_T2, R_T2, R_S9);
 	jit_jump_if(c, i, BNE, R_T2, R_ZERO);
-	LW(R_T2, R_T0, (int) offsetof(struct pd_block, jit) + 4 * c->sp16);
-	jit_jump_if(c, i, BEQ, R_T2, R_ZERO);
+	jit_jump_if(c, i, BEQ, R_T3, R_ZERO);
 	SW(R_T0, R_S5, RUN(bk));
-	JALR(R_ZERO, R_T2, 0);
+	JALR(R_ZERO, R_T3, 0);
 }
 
 static void jit_rel_target(struct jit_ctx *c, const u8 *nx, s32 d);
@@ -665,6 +683,7 @@ static void jit_ptr(struct jit_ctx *c, int d, int sg, int off, int size, bool wr
 	SLLI(R_T4, R_T4, 4);
 	ADD(R_T4, R_T4, R_S1);                   /* t4: the TLB entry */
 	LW(R_T3, R_T4, wr ? (int) offsetof(struct ftlb_entry, jtag) : (int) offsetof(struct ftlb_entry, rtag));
+	LW(d, R_T4, (int) offsetof(struct ftlb_entry, delta));   /* (early: no wait for it below) */
 	if (size > 1) { ADDI(R_T6, R_T5, size - 1); SRLI(R_T6, R_T6, 12); }
 	else SRLI(R_T6, R_T5, 12);
 	if (!wr) {
@@ -678,8 +697,7 @@ static void jit_ptr(struct jit_ctx *c, int d, int sg, int off, int size, bool wr
 	} else {
 		jb->full = true;
 	}
-	LW(R_T3, R_T4, (int) offsetof(struct ftlb_entry, delta));
-	ADD(d, R_T5, R_T3);
+	ADD(d, R_T5, d);
 	if (wr && !jb->full) c->cold[c->ncold++].back = jb->p;
 }
 
@@ -817,8 +835,9 @@ static void jit_set_sp(struct jit_ctx *c, int v)
 static void jit_cc(struct jit_ctx *c, int op, int mask)
 {
 	struct jit_buf *jb = &c->b;
-	if (op >= 0 && c->cc_op != op) { jit_li(jb, R_T6, op); SW(R_T6, R_S0, OFF(cc.op)); c->cc_op = op; }
-	if (c->cc_mask != mask) { jit_li(jb, R_T6, mask); SW(R_T6, R_S0, OFF(cc.mask)); c->cc_mask = mask; }
+	jit_cc_store(c, op >= 0 && c->cc_op != op ? op : -1, c->cc_mask != mask ? mask : -1, op, mask);
+	if (op >= 0) c->cc_op = op;
+	c->cc_mask = mask;
 }
 
 /* d = s & imm (t6 for an immediate ANDI can't have) */
@@ -840,12 +859,12 @@ static void jit_mask_clear(struct jit_ctx *c, int bits)
 		if (c->cc_mask & bits) {
 			c->cc_mask &= ~bits;
 			jit_li(jb, R_T6, c->cc_mask);
-			SW(R_T6, R_S0, OFF(cc.mask));
+			SH(R_T6, R_S0, OFF(cc.mask));
 		}
 	} else {
-		LW(R_T5, R_S0, OFF(cc.mask));
+		LHU(R_T5, R_S0, OFF(cc.mask));
 		jit_andi(c, R_T5, R_T5, ~bits);
-		SW(R_T5, R_S0, OFF(cc.mask));
+		SH(R_T5, R_S0, OFF(cc.mask));
 	}
 	if (c->ks != KS_NONE) c->ks = KS_ZS;
 }
@@ -1026,7 +1045,7 @@ static void jit_alu_op(struct jit_ctx *c, int a, int sz)
 		/* the op: ADC (0) or ADD (1), SBB (2) or SUB (3), as the carry was */
 		ADDI(R_T6, R_ZERO, a == JA_ADC ? CC_ADD : CC_SUB);
 		SUB(R_T6, R_T6, R_A0);
-		SW(R_T6, R_S0, OFF(cc.op));
+		SH(R_T6, R_S0, OFF(cc.op));
 		c->pf.on = false;
 		c->cc_op = -1;
 		jit_cc(c, -1, FL_ALL);

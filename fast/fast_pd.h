@@ -59,6 +59,14 @@ struct pd_block {
 #define PD_CODE(bk) ((const u8 *) ((bk)->u + (bk)->n))
 
 static const u32 pd_zero;
+#ifdef FAST_JIT
+/* a link slot's block when it has none: no code, matches no place (the recompiler's jumps load its fields
+ * without checking for NULL) */
+static struct pd_block pd_nolink_block;
+#define PD_NOLINK (&pd_nolink_block)
+#else
+#define PD_NOLINK NULL
+#endif
 static u8 *pd_arena, *pd_free;
 static struct pd_block **pd_hash;
 static unsigned pd_gen;            /* +1 when all blocks go (link slots in them must not be written then) */
@@ -275,7 +283,7 @@ static const u8 *pd_one(CPUI386 *cpu, const u8 *p, bool code16, struct pd_uop *u
 	u8 op = *p++;
 	u8 m;
 	*stop = false;
-	u->link = NULL;
+	u->link = PD_NOLINK;
 #define MODRM() (m = *p++, u->r = (m >> 3) & 7, u->rm = m & 7)
 #define EA() (p = pd_ea(cpu, p, m, a16, sgo, u))
 #define IMM(sz) ((sz) == 0 ? (u32) *p++ : (sz) == 1 ? (p += 2, (u32) *(u16a *) (p - 2)) : (p += 4, *(u32a *) (p - 4)))
@@ -697,7 +705,7 @@ static size_t pd_decode(CPUI386 *cpu, struct pd_block *bk, const u8 *host, const
 		n++;
 		if (!q) {   // unknown: pd_classic runs it in fast_ops.h
 			u->h = pd_h[PD_classic];
-			u->link = NULL;
+			u->link = PD_NOLINK;
 			// r = 1: STI, MOV SS, POP SS (they delay interrupts: leave blocks)
 			const u8 *q2 = p;
 			while (q2 < p + 4 && (*q2 == 0x66 || *q2 == 0x67 || (*q2 & 0xe7) == 0x26 || (*q2 & 0xfe) == 0x64)) q2++;
@@ -720,7 +728,7 @@ static size_t pd_decode(CPUI386 *cpu, struct pd_block *bk, const u8 *host, const
 	} else {
 		struct pd_uop *e = &bk->u[n++];
 		e->h = pd_h[PD_end];
-		e->link = NULL;
+		e->link = PD_NOLINK;
 		e->ip = p - host;
 		bk->n = n;
 		bk->nbytes = p - host;
