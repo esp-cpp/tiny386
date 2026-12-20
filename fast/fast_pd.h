@@ -48,12 +48,11 @@ struct pd_block {
 	u16 dlo, dhi;              /* code bytes [dlo, dhi) stored to by uops since, when pd_ep was dep */
 	u32 dep;
 #ifdef FAST_JIT
-	void *jit;                 /* the recompiler's code for the uops (fast_jit.h), when jit_gen is its */
-	unsigned jit_gen;
-	uword jit_spmask;          /* the stack size it was compiled for */
+	void *jit[2];              /* the recompiler's code for the uops (fast_jit.h), for a 32-bit, a 16-bit stack */
+	unsigned jit_gen;          /* jit_gen when compiled (else none: jit_enter) */
 	u16 jit_hits;              /* runs before it was compiled */
 	u8 jit_segs;               /* segments it reads through (a null one: not run) */
-	u8 jit_done;               /* compiled already (or not worth it) */
+	u8 jit_done;               /* compiled already or not worth it (a bit per stack size) */
 #endif
 	struct pd_uop u[];
 };
@@ -683,8 +682,9 @@ static size_t pd_decode(CPUI386 *cpu, struct pd_block *bk, const u8 *host, const
 	int n = 0;
 	bool stop = false;
 #ifdef FAST_JIT
-	bk->jit = NULL;
+	bk->jit[0] = bk->jit[1] = NULL;
 	bk->jit_gen = 0;   /* (pd_flush made jit_gen 1 or more: jit_enter starts its count) */
+	bk->jit_segs = 0;
 	bk->jit_hits = 0;
 	bk->jit_done = 0;
 #endif
@@ -731,13 +731,27 @@ static size_t pd_decode(CPUI386 *cpu, struct pd_block *bk, const u8 *host, const
 	return (((uintptr_t) PD_CODE(bk) + bk->nbytes + al) & ~al) - (uintptr_t) bk;
 }
 
+/* a RAM page gets blocks' code: the TLB's entries for the recompiler's stores there go (jtag) */
+static void pd_code_page(const u8 *phys, uword page)
+{
+	for (int k = 0; k < 2; k++)
+		for (int i = 0; i < FTLB_N; i++) {
+			struct ftlb_entry *e = &ftlb_both[k][i];
+			if (e->jtag != (uword) -1 && (((e->jtag << 12) + e->delta - (uintptr_t) phys) >> 12) == page)
+				e->jtag = -1;
+		}
+}
+
 /* mark bk's lines in pd_codeln (from 3 bytes before: a 4-byte store there reaches the code) */
 static void pd_lines(CPUI386 *cpu, const struct pd_block *bk)
 {
 	const uword s = bk->host - cpu->phys_mem;
 	if (bk->nbytes)
 		for (uword a = s > 3 ? s - 3 : 0, e = s + bk->nbytes; a < e; a = (a | 127) + 1)
-			if (a < pd_ram) pd_codeln[a >> 12] |= 1u << ((a >> 7) & 31);
+			if (a < pd_ram) {
+				if (!pd_codeln[a >> 12]) pd_code_page(cpu->phys_mem, a >> 12);
+				pd_codeln[a >> 12] |= 1u << ((a >> 7) & 31);
+			}
 }
 
 #define PD_MOST (sizeof(struct pd_block) + PD_MAX * sizeof(struct pd_uop) + PD_MAX * 15 + 16)
@@ -843,7 +857,7 @@ static bool pd_patch(CPUI386 *cpu, struct pd_block *bk)
 	memcpy((u8 *) PD_CODE(bk) + bk->dlo, bk->host + bk->dlo, bk->dhi - bk->dlo);
 	bk->dhi = 0;
 #ifdef FAST_JIT
-	bk->jit = NULL;   /* (other uops now) */
+	bk->jit[0] = bk->jit[1] = NULL;   /* (other uops now) */
 	bk->jit_gen = 0;
 #endif
 	return true;

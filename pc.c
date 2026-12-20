@@ -135,7 +135,9 @@ static void cpu_enable_fpu(CPUABS *cpu)
 #ifndef MIXER_BUF_LEN
 #define MIXER_BUF_LEN 128
 #endif
-#define PC_STEP_COUNT 512
+#ifndef PC_STEP_COUNT
+#define PC_STEP_COUNT 512   /* instructions between the devices' steps */
+#endif
 void pcmalloc_init(void *ptr, long len);
 #else
 #define MIXER_BUF_LEN 2048

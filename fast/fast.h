@@ -31,7 +31,8 @@ struct ftlb_entry {
 	uword rtag, wtag;   /* the page mapped for reads / for writes, or -1 */
 	uintptr_t delta;    /* host address = linear address + delta */
 #if UINTPTR_MAX == 0xffffffff
-	uword pad;          /* 16 bytes: index by shift */
+	uword jtag;         /* (16 bytes: index by shift) the recompiler's stores: wtag while the page has no
+			       blocks' code (fast_jit.h), or -1 */
 #endif
 };
 /* user pages and supervisor pages differ under paging: one TLB for CPL 3, one for CPL 0-2 */
@@ -53,7 +54,7 @@ static void ftlb_flush(CPUI386 *cpu)
 {
 	for (int k = 0; k < 2; k++)
 		for (int i = 0; i < FTLB_N; i++)
-			ftlb_both[k][i].rtag = ftlb_both[k][i].wtag = -1;
+			ftlb_both[k][i].rtag = ftlb_both[k][i].wtag = ftlb_both[k][i].jtag = -1;
 	ftlb_cr0 = cpu->cr0 & FTLB_CR0;
 	ftlb_cr3 = cpu->cr3;
 	ftlb_gen = tlb_gen;
@@ -91,7 +92,7 @@ static noinline u8 *ftlb_miss(CPUI386 *cpu, uword lin, int size, int write)
 		return NULL;
 	uintptr_t delta = (uintptr_t) cpu->phys_mem + paddr - (pg << 12);
 	if (e->delta != delta || e->rtag != pg)
-		e->wtag = -1;
+		e->wtag = e->jtag = -1;
 	e->delta = delta;
 	e->rtag = pg;
 	if (write)
