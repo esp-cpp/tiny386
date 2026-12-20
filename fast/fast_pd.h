@@ -85,7 +85,7 @@ static struct pd_block *pd_cur;    /* the block running (a global: no register f
 #define PD_J16(X, p) X(p##0) X(p##1) X(p##2) X(p##3) X(p##4) X(p##5) X(p##6) X(p##7) \
 	X(p##8) X(p##9) X(p##a) X(p##b) X(p##c) X(p##d) X(p##e) X(p##f)
 #ifdef PD_X87_ENABLED
-#define PD_X87(X) X(x87_reg) X(x87_mem)
+#define PD_X87(X) X(x87_reg) X(x87_mem) X(x87_memg)
 #else
 #define PD_X87(X)
 #endif
@@ -320,7 +320,14 @@ static const u8 *pd_one(CPUI386 *cpu, const u8 *p, bool code16, struct pd_uop *u
 			*hi = PD_x87_mem;
 			return p;
 		}
-		return NULL;
+		/* the others with memory: fpu_exec2 (its accesses tiny386's: the block ends after it, as its stores
+		 * may be to its code) */
+		EA();
+		u->i = op - 0xd8;
+		u->rm = o16;
+		*hi = PD_x87_memg;
+		*stop = true;
+		return p;
 #endif
 	case 0x0f:
 		op = *p++;

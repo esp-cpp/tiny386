@@ -10,3 +10,4 @@ w2/
 work/
 work-*/
 w[0-9]*/
+bench-*.elf

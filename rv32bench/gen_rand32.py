@@ -81,7 +81,7 @@ def one(depth):
     sz = rnd.choice([1, 2, 4, 4, 4])
     p = size_prefix(sz)
     w = 0 if sz == 1 else 1
-    k = rnd.randrange(35)
+    k = rnd.randrange(37)
     if k == 0:   # mov r, imm
         r = reg_for(sz)
         return p + bytes([(0xb0 if sz == 1 else 0xb8) + r]) + imm(sz), 0
@@ -213,6 +213,33 @@ def one(depth):
         else:
             pre, m = mem_operand(r)
         return pre + p + b'\x0f' + rnd.choice([b'\xa4', b'\xac']) + m + bytes([rnd.choice([0, 1, 2, 7, 15, 16, 17, 31])]), 0
+    if k in (31, 32):  # x87, the stack as it was after it
+        def m(g):
+            pre, mm = mem_operand(g)
+            return pre, mm
+        c = rnd.randrange(8)
+        if c == 0:   # FLD m64; FSTP m64
+            p1, m1 = m(0); p2, m2 = m(3)
+            return p1 + b'\xdd' + m1 + p2 + b'\xdd' + m2, 0
+        if c == 1:   # FILD m32; FMUL st0, st0; FISTP m32
+            p1, m1 = m(0); p2, m2 = m(3)
+            return p1 + b'\xdb' + m1 + b'\xd8\xc8' + p2 + b'\xdb' + m2, 0
+        if c == 2:   # FLD1; FLDPI; FADDP st1; FSTP m32
+            p2, m2 = m(3)
+            return b'\xd9\xe8\xd9\xeb\xde\xc1' + p2 + b'\xd9' + m2, 0
+        if c == 3:   # FLD m32; FSQRT; FCHS; FST m64; FSTP st0
+            p1, m1 = m(0); p2, m2 = m(2)
+            return p1 + b'\xd9' + m1 + b'\xd9\xfa\xd9\xe0' + p2 + b'\xdd' + m2 + b'\xdd\xd8', 0
+        if c == 4:   # FLDZ; FCOMP st0; FSTSW AX
+            return b'\xd9\xee\xd8\xd8\xdf\xe0', 0
+        if c == 5:   # FLD m64; FLD st0; FXCH st1; FSUBP st1; FDIVR m64?; FSTP m64
+            p1, m1 = m(0); p2, m2 = m(7); p3, m3 = m(3)
+            return p1 + b'\xdd' + m1 + b'\xd9\xc0\xd9\xc9\xde\xe9' + p2 + b'\xdc' + m2 + p3 + b'\xdd' + m3, 0
+        if c == 6:   # FNSTCW m16; FLDCW m16
+            p1, m1 = m(7); p2, m2 = m(5)
+            return p1 + b'\xd9' + m1 + p2 + b'\xd9' + m2, 0
+        p1, m1 = m(7)   # FNSTSW m16
+        return p1 + b'\xdd' + m1, 0
     if k in (28, 29):  # ALU with the carry (more of them)
         op = rnd.choice([0x10, 0x18])
         if rnd.random() < 0.5:
@@ -348,6 +375,7 @@ EBP_SEG = b'\x3e' if 'stack16' in ENV else b''
 emit(b'\xbd' + struct.pack('<I', 0 if W16 else BUF - (DS_BASE if 'stack16' in ENV else SS_BASE)))   # mov ebp, ...
 for r in REGS:
     emit(bytes([0xb8 + r]) + struct.pack('<I', rnd.getrandbits(32)))
+emit(b'\xdb\xe3')                                  # fninit
 emit(b'\xc7\x05' + struct.pack('<II', COUNTER, iterations))   # mov dword [COUNTER], n
 if W16:
     slot_at = len(prog) + 7

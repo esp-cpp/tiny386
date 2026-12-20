@@ -19,10 +19,13 @@ vga_mem_size = 1M
 gen = 5
 fpu = 1
 INI
+# the reference: x87 by tiny386 when built so (X87= OUT=bench-nox87.elf build.sh), else the pre-decoded blocks
+REF=bench.elf
+[ -f $R/bench-nox87.elf ] && REF=bench-nox87.elf
 bad=0
 for seed in $(seq $1 $(($1 + $2 - 1))); do
   python3 -I $R/gen_rand32.py $seed $W/rand.bin ${3:-200} ${4:-300} > /dev/null
-  a=$(cd $W && ELF=bench.elf EXTRA=DUMP=2228224 timeout 600 $R/run.sh $W/rand.ini 400 - 2>&1 | grep -E 'ram hash|dump' | tr '\n' ' ')
+  a=$(cd $W && ELF=$REF EXTRA=DUMP=2228224 timeout 600 $R/run.sh $W/rand.ini 400 - 2>&1 | grep -E 'ram hash|dump' | tr '\n' ' ')
   b=$(cd $W && ELF=bench-jit.elf EXTRA=DUMP=2228224 timeout 600 $R/run.sh $W/rand.ini 400 - 2>&1 | grep -E 'ram hash|dump|jit:' | tr '\n' ' ')
   if [ "${b#"$a"}" != "$b" ]; then
     echo "seed $seed: same ($a; $(echo "$b" | grep -o 'ran [0-9]* uops'))"

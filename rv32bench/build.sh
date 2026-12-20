@@ -5,7 +5,7 @@ B=$(cd "$(dirname "$0")" && pwd)
 T=${T:-$(cd "$B/.." && pwd)}
 CC=${CC:-riscv32-esp-elf-gcc}
 ARCH="-march=rv32imafc_zicsr_zifencei -mabi=ilp32f"
-DEFS="-DBUILD_ESP32 -DUSE_FAST -DFAST_PD -DBPP=16 -DFULL_UPDATE -DI386_ENABLE_FPU -DUSE_FMOPL -DMIXER_BUF_LEN=512 -DIRAM_ATTR_CPU_EXEC1="
+DEFS="${X87--DPD_X87_ENABLED} -DBUILD_ESP32 -DUSE_FAST -DFAST_PD -DBPP=16 -DFULL_UPDATE -DI386_ENABLE_FPU -DUSE_FMOPL -DMIXER_BUF_LEN=512 -DIRAM_ATTR_CPU_EXEC1="
 CFLAGS="$ARCH -O2 -g -std=gnu11 -w -ffunction-sections -fdata-sections -I$B/stub -I$T $DEFS $*"
 O=$B/obj-$(basename ${OUT:-bench.elf} .elf)
 mkdir -p $O

@@ -406,6 +406,13 @@ pd_x87_mem: {
 	PD_NEXT;
 }
 
+pd_x87_memg: {   /* D8-DF with memory but DD /0 /2 /3 (fpu_exec2: tiny386's accesses, its faults) */
+	if (unlikely(!cpu->fpu || (cpu->cr0 & 0xc))) goto pd_slow;
+	PD_EA(off);
+	if (unlikely(!fpu_exec2(cpu->fpu, cpu, pu->rm, pu->i, pu->r, pu->sg, off))) goto pd_x87_fault;
+	PD_NEXT;
+}
+
 pd_x87_fault:
 	cpu->ip = EIP_OF(bh + pu->ip);
 	cpu->next_ip = EIP_OF(PD_NEXTIP);

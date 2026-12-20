@@ -57,7 +57,7 @@ static u32 *jit_code, *jit_free, *jit_exit;   /* the code, its free part, the sh
 static u32 *jit_slow[2][2];   /* the shared jumps (jit_slow_stub), by code16 and a 16-bit stack */
 static u32 *jit_first;        /* the first block's code (after the shared parts) */
 static u32 *jit_entry;        /* the shared entry (jit_enter's call: the frame, the registers, the block's code) */
-static u32 *jit_access[2][3]; /* the shared TLB lookups (jit_access_stub), by store and size 1 2 4 */
+static u32 *jit_access[2][4]; /* the shared TLB lookups (jit_access_stub), by store and size 1 2 4 8 */
 /* jit_gen (fast_pd.h): +1 when all code goes (pd_flush too); a block's code is valid while its jit_gen is it */
 static bool jit_failed;
 
@@ -729,7 +729,13 @@ static void jit_ptr(struct jit_ctx *c, int d, int sg, int off, int size, bool wr
 		LW(R_T4, R_S0, OFF(seg[sg].base));
 		ADD(R_T5, R_T4, off);                /* t5: linear */
 	}
-	const u32 *stub = jit_access[wr][size == 1 ? 0 : size == 2 ? 1 : 2];
+	if (wr && size > 4) {
+		/* (a store of 8 bytes within a line of 128: the stub checks the first byte's) */
+		ANDI(R_T6, R_T5, 127);
+		SLTIU(R_T6, R_T6, 128 - size + 1);
+		jit_exit_if(c, BEQ, R_T6, R_ZERO);
+	}
+	const u32 *stub = jit_access[wr][size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3];
 	je(jb, rv_jal(R_T0, (int) ((uintptr_t) stub - (uintptr_t) jb->p)));
 	jit_exit_if(c, BNE, R_T3, R_ZERO);
 	if (d != R_T4) MV(d, R_T4);
@@ -877,6 +883,27 @@ static void jit_h_keep_cf(CPUI386 *cpu)
 	int cf = fast_get_CF(cpu);
 	SET_BIT(cpu->flags, cf, CF);
 }
+
+#ifdef PD_X87_ENABLED
+/* x87 (pd_x87_reg, pd_x87_mem, pd_x87_memg): 0 not done (no FPU, CR0's EM or TS: #NM; or a fault: the
+ * handler does the instruction again, and the fault) */
+static int jit_h_x87_reg(CPUI386 *cpu, int opgi)
+{
+	if (!cpu->fpu || (cpu->cr0 & 0xc)) return 0;
+	return fpu_exec1(cpu->fpu, cpu, opgi & 7, (opgi >> 3) & 7, opgi >> 6);
+}
+static int jit_h_x87_mov64(CPUI386 *cpu, int group, void *p)
+{
+	if (!cpu->fpu || (cpu->cr0 & 0xc)) return 0;
+	fpu_move_real64(cpu->fpu, group, p);
+	return 1;
+}
+static int jit_h_x87_memg(CPUI386 *cpu, int opgs, uword off)
+{
+	if (!cpu->fpu || (cpu->cr0 & 0xc)) return 0;
+	return fpu_exec2(cpu->fpu, cpu, opgs >> 6 & 1, opgs & 7, opgs >> 3 & 7, opgs >> 8, off);
+}
+#endif
 
 /* a field of the flags into a register: the pending one's, or tmp loaded from cc */
 static int jit_fl(struct jit_ctx *c, int tmp, int has, int preg, int off)
@@ -1618,6 +1645,44 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 		return true;
 	}
 	}
+#ifdef PD_X87_ENABLED
+	/* x87: helpers (the flags may change: cpu_setflags; FSTSW AX writes AX) */
+	if (hi == PD_x87_reg) {
+		const bool ax = u->i == 7 && u->r == 4;   /* DF E0: FSTSW AX */
+		if (ax) SW(G(0), R_S0, OFF(gprx));
+		jit_li(jb, R_A1, (u32) (u->i | u->r << 3 | u->rm << 6));
+		jit_call(c, (const void *) jit_h_x87_reg);
+		jit_exit_if(c, BEQ, R_A0, R_ZERO);
+		if (ax) LW(G(0), R_S0, OFF(gprx));
+		c->cc_op = c->cc_mask = -1;
+		c->ks = KS_NONE;
+		return true;
+	}
+	if (hi == PD_x87_mem) {
+		/* FLD FST FSTP m64: the access checked, its eight bytes moved */
+		jit_mem(c, u, R_A2, 8, u->r != 0);
+		ADDI(R_A1, R_ZERO, u->r);
+		jit_call(c, (const void *) jit_h_x87_mov64);
+		jit_exit_if(c, BEQ, R_A0, R_ZERO);
+		return true;
+	}
+	if (hi == PD_x87_memg) {
+		/* the others: fpu_exec2 (its stores tiny386's: may advance pd_ep, so back to fast_exec after it) */
+		{
+			const int off = jit_ea(c, u, R_A2);
+			if (off != R_A2) MV(R_A2, off);
+		}
+		jit_li(jb, R_A1, (u32) (u->i | u->r << 3 | (u->rm & 1) << 6 | u->sg << 8));
+		jit_call(c, (const void *) jit_h_x87_memg);
+		jit_exit_if(c, BEQ, R_A0, R_ZERO);
+		c->cc_op = c->cc_mask = -1;
+		c->ks = KS_NONE;
+		c->k = k + 1;
+		jit_exit_k(c, k + 1);
+		c->dead = true;
+		return true;
+	}
+#endif
 	if (hi >= PD_j16_0 && hi <= PD_j32_f) {
 		/* Jcc: on if not taken, else the jump */
 		struct jit_fixes f = { .n = 0 };
@@ -1658,7 +1723,7 @@ static bool jit_shared(void)
 	for (int k16 = 0; k16 < 2; k16++)
 		for (int s16 = 0; s16 < 2; s16++) jit_slow[k16][s16] = jit_slow_stub(jb, k16, s16);
 	for (int w = 0; w < 2; w++)
-		for (int z = 0; z < 3; z++) jit_access[w][z] = jit_access_stub(jb, w, 1 << z);
+		for (int z = 0; z < 4; z++) jit_access[w][z] = jit_access_stub(jb, w, 1 << z);
 	if (eb.full) return false;
 	jit_code_sync(jit_code, (eb.p - jit_code) * 4);
 	jit_first = jit_free = eb.p;
