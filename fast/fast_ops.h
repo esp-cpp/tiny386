@@ -852,6 +852,7 @@ FL(movs_io):   // either side may be MMIO; both checked before any read (reads h
 		u8 *s, *d;
 		FPTR(s, ss, si, n, 0);
 		FPTR(d, SEG_ES, di, n, 1);
+		FAST_WROTE(dir > 0 ? d : d - (cnt - 1) * n, cnt * n);
 		if (dir > 0 && (d + cnt * n <= s || d >= s + cnt * n)) {
 			FMEMCPY(d, s, cnt * n);
 		} else {
@@ -892,6 +893,7 @@ FL(stos_io): {
 		if (adsz16 && (dir > 0 ? di + cnt * n > 0x10000 : di < (cnt - 1) * n))
 			goto slow;
 		u8 *d; FPTR_IO(d, SEG_ES, di, n, 1, FL(stos_rep_io));
+		FAST_WROTE(dir > 0 ? d : d - (cnt - 1) * n, cnt * n);
 		if (n == 1 && dir > 0) FMEMSET(d, v, cnt);
 		else for (uword i = 0; i < cnt; i++, d += dir) {
 			if (n == 1) fs8(d, v); else if (n == 2) fs16(d, v); else fs32(d, v);

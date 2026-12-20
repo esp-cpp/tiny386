@@ -340,6 +340,9 @@ static noinline bool fast_window(CPUI386 *cpu, uword eip, struct fast_win *w)
 
 #ifdef FAST_PD
 #include "fast_pd.h"
+#ifdef FAST_JIT
+#include "fast_jit.h"
+#endif
 #endif
 
 /*
@@ -417,7 +420,8 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 	 * them), so blocks only for more steps than that; fewer (single steps) are exact. (Stopping exactly costs 13%
 	 * on an ESP32-P4: slices then end inside blocks, and the next one starts new blocks there.) */
 	const bool pd_on = stepcount > PD_MAX && pd_init(cpu);
-	pd_ep++;                      /* devices may have written code since */
+	/* (RAM written outside the uops since: tiny386, devices, fast_ops.h below, advanced pd_ep if it had
+	 * blocks' code: fast_ram_written) */
 #define PD_UNCALL do { if (pd_call) { pd_call = false; steps += pd_saved; } } while (0)
 #define PD_GO_ON (!cpu->halt && (cpu->flags & VM) == vm0 && !(cpu->intr && (cpu->flags & IF)))
 #define PD_ENTER do { if (pd_on) goto pd_enter; } while (0)
@@ -449,6 +453,12 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 #define JUMP_ABS(neweip) do { pc = (const u8 *) (ipd + (uword) (neweip)); PD_JUMPED; JUMP_BELOW; } while (0)
 	/* host address of a memory operand, or the instruction goes to tiny386. The tag is compared with the
 	 * page of the last byte, so an access across pages misses (and ftlb_miss refuses it). */
+	/* a store here (fast_ops.h) to RAM at host p: lines with blocks' code have them all compared again */
+#ifdef FAST_PD
+#define FAST_WROTE(p, n) fast_ram_written((uword) ((const u8 *) (p) - cpu->phys_mem), (n))
+#else
+#define FAST_WROTE(p, n) do { } while (0)
+#endif
 #define FPTR(p, sg, off, size, wr) do { \
 		if (unlikely(nullsegs) && (nullsegs & (1 << (sg)))) goto slow; \
 		uword _lin = cpu->seg[sg].base + (off); \
@@ -458,6 +468,7 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 			p = (u8 *) (uintptr_t) (_lin + _e->delta); \
 		else if (!(p = ftlb_miss(cpu, _lin, (size), (wr)))) \
 			goto slow; \
+		if (wr) FAST_WROTE(p, size); \
 	} while (0)
 	/* as FPTR, but an access that isn't to RAM goes to LABEL (mlin, msize set) to try MMIO */
 #define FPTR_IO(p, sg, off, size, wr, LABEL) do { \
@@ -472,6 +483,7 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 			msize = (size); \
 			goto LABEL; \
 		} \
+		if (wr) FAST_WROTE(p, size); \
 	} while (0)
 #define EA_OFF(off, m) \
 	seg = SEG_OVERRIDE; \
@@ -675,7 +687,19 @@ slow_eip:
 void cpui386_reset(CPUI386 *cpu)
 {
 	ftlb_cr0 = -1;
+#ifdef FAST_PD
+	pd_ep++;   /* (the ROMs loaded again) */
+#endif
 	tiny386_reset(cpu);
+}
+
+void cpui386_reset_pm(CPUI386 *cpu, uint32_t start_addr)
+{
+	ftlb_cr0 = -1;
+#ifdef FAST_PD
+	pd_ep++;
+#endif
+	tiny386_reset_pm(cpu, start_addr);
 }
 
 /* tiny386's cpui386_step, with fast_exec for cpu_exec1 */

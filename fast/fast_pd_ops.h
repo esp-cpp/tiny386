@@ -314,8 +314,7 @@ pd_end: { pc = bh + pu->ip; lk = &((struct pd_uop *) pu)->link; goto pd_go; }
 pd_leave: { static struct pd_block *none; none = NULL; pc = bh + pu->ip; lk = &none; goto pd_go; }   // after pd_wrote cut the block
 pd_classic:   // unknown instruction, by fast_ops.h; with steps = 0 its NEXT exits to out, which returns here
 	pc = bh + pu->ip;
-	if (pu->rm) pd_ep++;   // may write code
-	if (pu->r) DISPATCH;   // STI, MOV SS, POP SS: fast_ops.h up to its next jump
+	if (pu->r) DISPATCH;   // STI, MOV SS, POP SS: fast_ops.h up to its next jump (its stores: FAST_WROTE)
 	lk = &((struct pd_uop *) pu)->link;
 	pd_saved = steps;
 	steps = 0;
@@ -338,7 +337,6 @@ pd_jumped:   // from fast_ops.h, after a jump to pc
 	if (unlikely(--steps < 0)) goto out;
 	if (unlikely((uintptr_t) pc - (uintptr_t) win_lo >= (uintptr_t) win_end - (uintptr_t) win_lo)) goto refill;
 pd_enter:   // pc in the code window: run blocks from there
-	pd_ep++;   // fast_ops.h may have written code
 	bk = pd_get(cpu, pc, win_end, code16);
 pd_try:   // bk from pd_get: checked
 	if (unlikely(!bk || !bk->n)) DISPATCH;
@@ -362,6 +360,28 @@ pd_start:
 	pd_cur = bk;
 	bh = bk->host;
 	pu = bk->u;
+#ifdef FAST_JIT
+	{   /* the recompiler's code (fast_jit.h) runs the uops it knows, maybe on into more blocks; then the
+	     * handlers run on from where it stopped, or pd_go takes the jump it left */
+		struct jit_run _r = { .bk = bk, .steps = steps, .ipd = ipd, .win_lo = win_lo,
+				      .win_len = (uintptr_t) win_end - (uintptr_t) win_lo, .nullsegs = nullsegs,
+				      .sp_mask0 = sp_mask };
+		const int _k = jit_enter(cpu, bk, &_r);
+		if (_r.bk != bk) {
+			bk = _r.bk;
+			pd_cur = bk;
+			bh = bk->host;
+		}
+		steps = _r.steps;
+		if (_k < 0) {
+			pc = _r.pc;
+			lk = _r.lk;
+			goto pd_go;
+		}
+		steps -= _k;
+		pu = bk->u + _k;
+	}
+#endif
 	goto *pu->h;
 pd_slow:   // the uop's instruction to tiny386
 	ins = bh + pu->ip;

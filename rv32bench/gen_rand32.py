@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""gen_rand32.py <seed> <out.bin> [iterations] [body length]: a random 32-bit x86 program for differential tests.
+
+The program runs as a "kernel" through linuxstart (protected mode, flat segments, interrupts off, at
+0x100000): it loops over a random body of the instructions the recompiler knows (MOV, the ALU ops, INC DEC,
+PUSH POP, LEA, MOVZX MOVSX, Jcc forward, CALL RET) mixed with ones it doesn't (shifts, SETcc, ADC SBB, XCHG,
+NOT NEG): every register but ESP and EBP, 8 16 and 32-bit forms, memory through EBP (a buffer at 2 MB),
+[EBP + ESI*4 + d] with ESI masked first. At the end it stores the registers and flags at 0x220000 and halts.
+Runs with and without the recompiler must leave the same RAM.
+"""
+import random
+import struct
+import sys
+
+seed = int(sys.argv[1])
+out = sys.argv[2]
+iterations = int(sys.argv[3]) if len(sys.argv) > 3 else 2000
+body_len = int(sys.argv[4]) if len(sys.argv) > 4 else 300
+rnd = random.Random(seed)
+
+BASE = 0x100000
+BUF = 0x200000       # EBP: the data buffer
+COUNTER = 0x210000
+RESULT = 0x220000
+REGS = [0, 1, 2, 3, 6, 7]   # eax ecx edx ebx esi edi (not esp, ebp)
+R8 = [0, 1, 2, 3, 4, 5, 6, 7]  # al cl dl bl ah ch dh bh
+
+def modrm(mod, reg, rm):
+    return bytes([(mod << 6) | (reg << 3) | rm])
+
+def mem_operand(reg):
+    """a memory operand through EBP: [ebp+d8], [ebp+d32], or [ebp+esi*4+d8] (esi masked before)"""
+    k = rnd.randrange(3)
+    if k == 0:
+        return b'', modrm(1, reg, 5) + bytes([rnd.randrange(0, 120)])
+    if k == 1:
+        return b'', modrm(2, reg, 5) + struct.pack('<I', rnd.randrange(0, 0x1000))
+    return b'\x83\xe6\x1f', modrm(1, reg, 4) + bytes([(2 << 6) | (6 << 3) | 5, rnd.randrange(0, 120)])
+
+def size_prefix(sz):
+    return b'\x66' if sz == 2 else b''
+
+def imm(sz):
+    return struct.pack('<B' if sz == 1 else '<H' if sz == 2 else '<I', rnd.getrandbits(8 * sz))
+
+def reg_for(sz):
+    return rnd.choice(R8) if sz == 1 else rnd.choice(REGS)
+
+def one(depth):
+    """one random instruction (bytes, stack change)"""
+    sz = rnd.choice([1, 2, 4, 4, 4])
+    p = size_prefix(sz)
+    w = 0 if sz == 1 else 1
+    k = rnd.randrange(34)
+    if k == 0:   # mov r, imm
+        r = reg_for(sz)
+        return p + bytes([(0xb0 if sz == 1 else 0xb8) + r]) + imm(sz), 0
+    if k == 1:   # mov r, r
+        return p + bytes([0x88 + w]) + modrm(3, reg_for(sz), reg_for(sz)), 0
+    if k == 2:   # mov r, [m] / mov [m], r
+        pre, m = mem_operand(reg_for(sz))
+        return pre + p + bytes([rnd.choice([0x88, 0x8a]) + w]) + m, 0
+    if k == 3:   # mov [m], imm
+        pre, m = mem_operand(0)
+        return pre + p + bytes([0xc6 + w]) + m + imm(sz), 0
+    if k in (4, 5, 6):   # ALU r,r / r,m / m,r
+        op = rnd.choice([0x00, 0x08, 0x20, 0x28, 0x30, 0x38, 0x00, 0x28, 0x38, 0x10, 0x18])
+        if k == 4:
+            return p + bytes([op + rnd.choice([0, 2]) + w]) + modrm(3, reg_for(sz), reg_for(sz)), 0
+        pre, m = mem_operand(reg_for(sz))
+        return pre + p + bytes([op + (0 if k == 5 else 2) + w]) + m, 0
+    if k == 7:   # ALU r/m, imm
+        n = rnd.choice([0, 1, 4, 5, 6, 7, 7, 2, 3])
+        if rnd.random() < 0.5:
+            rm = modrm(3, n, reg_for(sz))
+            pre = b''
+        else:
+            pre, rm = mem_operand(n)
+        if sz != 1 and rnd.random() < 0.5:
+            return pre + p + b'\x83' + rm + bytes([rnd.getrandbits(8)]), 0
+        return pre + p + bytes([0x80 + w]) + rm + imm(sz), 0
+    if k == 8:   # TEST
+        if rnd.random() < 0.5:
+            return p + bytes([0x84 + w]) + modrm(3, reg_for(sz), reg_for(sz)), 0
+        return p + bytes([0xf6 + w]) + modrm(3, 0, reg_for(sz)) + imm(sz), 0
+    if k == 9:   # INC DEC r/m
+        if rnd.random() < 0.5:
+            return p + bytes([0xfe + w]) + modrm(3, rnd.randrange(2), reg_for(sz)), 0
+        pre, m = mem_operand(rnd.randrange(2))
+        return pre + p + bytes([0xfe + w]) + m, 0
+    if k == 10:  # INC DEC r32 (short)
+        return bytes([rnd.choice([0x40, 0x48]) + rnd.choice(REGS)]), 0
+    if k == 11:  # PUSH
+        if depth > 12:
+            return b'\x90', 0
+        c = rnd.randrange(3)
+        if c == 0:
+            return bytes([0x50 + rnd.choice(REGS + [5])]), 1
+        if c == 1:
+            return b'\x68' + imm(4), 1
+        return b'\x6a' + bytes([rnd.getrandbits(8)]), 1
+    if k == 12:  # POP
+        if depth <= 0:
+            return b'\x90', 0
+        return bytes([0x58 + rnd.choice(REGS)]), -1
+    if k == 13:  # LEA
+        r = rnd.choice(REGS)
+        pre, m = mem_operand(r)
+        return pre + b'\x8d' + m, 0
+    if k == 14:  # MOVZX MOVSX
+        op = rnd.choice([0xb6, 0xb7, 0xbe, 0xbf])
+        r = rnd.choice(REGS)
+        if rnd.random() < 0.5:
+            src = rnd.choice(R8) if op in (0xb6, 0xbe) else rnd.choice(REGS)
+            return b'\x0f' + bytes([op]) + modrm(3, r, src), 0
+        pre, m = mem_operand(r)
+        return pre + b'\x0f' + bytes([op]) + m, 0
+    if k in (15, 21, 22):  # shifts, rotates: by an immediate (0-31), by 1, by CL; register or memory
+        n = rnd.choice([0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31])
+        o = rnd.choice([0, 1, 2, 3, 4, 5, 7, 4, 5, 7])
+        if rnd.random() < 0.7:
+            pre, rm = b'', modrm(3, o, reg_for(sz))
+        else:
+            pre, rm = mem_operand(o)
+        form = rnd.randrange(3)
+        if form == 0:
+            return pre + p + bytes([0xc0 + w]) + rm + bytes([n]), 0
+        if form == 1:
+            return pre + p + bytes([0xd0 + w]) + rm, 0
+        return pre + p + bytes([0xd2 + w]) + rm, 0
+    if k == 16:  # SETcc
+        if rnd.random() < 0.6:
+            return b'\x0f' + bytes([0x90 + rnd.randrange(16)]) + modrm(3, 0, rnd.choice(R8)), 0
+        pre, m = mem_operand(0)
+        return pre + b'\x0f' + bytes([0x90 + rnd.randrange(16)]) + m, 0
+    if k == 17:  # XCHG
+        if rnd.random() < 0.6:
+            return p + bytes([0x86 + w]) + modrm(3, reg_for(sz), reg_for(sz)), 0
+        pre, m = mem_operand(reg_for(sz))
+        return pre + p + bytes([0x86 + w]) + m, 0
+    if k == 18:  # NOT NEG
+        if rnd.random() < 0.6:
+            return p + bytes([0xf6 + w]) + modrm(3, rnd.choice([2, 3]), reg_for(sz)), 0
+        pre, m = mem_operand(rnd.choice([2, 3]))
+        return pre + p + bytes([0xf6 + w]) + m, 0
+    if k == 23:  # MUL IMUL (one operand)
+        o = rnd.choice([4, 5])
+        if rnd.random() < 0.6:
+            return p + bytes([0xf6 + w]) + modrm(3, o, reg_for(sz)), 0
+        pre, m = mem_operand(o)
+        return pre + p + bytes([0xf6 + w]) + m, 0
+    if k == 24:  # IMUL r, r/m; IMUL r, r/m, imm
+        p = rnd.choice([b'', b'', b'\x66'])
+        r = rnd.choice(REGS)
+        if rnd.random() < 0.5:
+            pre, m = b'', modrm(3, r, rnd.choice(REGS))
+        else:
+            pre, m = mem_operand(r)
+        c = rnd.randrange(3)
+        if c == 0:
+            return pre + p + b'\x0f\xaf' + m, 0
+        if c == 1:
+            return pre + p + b'\x6b' + m + bytes([rnd.getrandbits(8)]), 0
+        return pre + p + b'\x69' + m + (imm(2) if p else imm(4)), 0
+    if k == 25:  # CLC STC CMC CLD STD
+        return bytes([rnd.choice([0xf8, 0xf9, 0xf5, 0xfc, 0xfd])]), 0
+    if k == 26:  # CBW CWDE CWD CDQ
+        return rnd.choice([b'\x66\x98', b'\x98', b'\x66\x99', b'\x99']), 0
+    if k == 27:  # PUSH m
+        if depth > 12:
+            return b'\x90', 0
+        pre, m = mem_operand(6)
+        if rnd.random() < 0.2:
+            return b'', 0   # (16-bit: below, as a pair)
+        return pre + b'\xff' + m, 1
+    if k in (28, 29):  # ALU with the carry (more of them)
+        op = rnd.choice([0x10, 0x18])
+        if rnd.random() < 0.5:
+            return p + bytes([op + rnd.choice([0, 2]) + w]) + modrm(3, reg_for(sz), reg_for(sz)), 0
+        if rnd.random() < 0.5:
+            return p + bytes([0x80 + w]) + modrm(3, rnd.choice([2, 3]), reg_for(sz)) + imm(sz), 0
+        pre, m = mem_operand(reg_for(sz))
+        return pre + p + bytes([op + rnd.choice([0, 2]) + w]) + m, 0
+    if k == 19:  # CMP r, imm (for the Jcc after)
+        return p + bytes([0x80 + w]) + modrm(3, 7, reg_for(sz)) + imm(sz), 0
+    if k == 20:  # MOV r32 from the stack / to it (through ESP, as compilers do)
+        if depth <= 0:
+            return b'\x90', 0
+        r = rnd.choice(REGS)
+        return rnd.choice([b'\x8b', b'\x89']) + modrm(1, r, 4) + b'\x24' + bytes([4 * rnd.randrange(depth)]), 0
+    return b'\x90', 0
+
+def body():
+    code = []   # list of (bytes, is_jcc_placeholder)
+    depth = 0
+    i = 0
+    while i < body_len:
+        r = rnd.random()
+        if r < 0.10 and i < body_len - 4:
+            # Jcc forward over the next 1-4 instructions
+            skip = rnd.randrange(1, 5)
+            cc = rnd.randrange(16)
+            seq = []
+            d = depth
+            for _ in range(skip):
+                b, dd = one(d)
+                if dd:   # (keep the stack the same on both paths)
+                    b, dd = b'\x90', 0
+                seq.append(b)
+            blob = b''.join(seq)
+            if len(blob) < 128:
+                code.append(bytes([0x70 + cc, len(blob)]) + blob)
+            else:
+                code.append(b'\x0f' + bytes([0x80 + cc]) + struct.pack('<i', len(blob)) + blob)
+            i += skip + 1
+            continue
+        if r < 0.13:
+            code.append((rnd.choice(['call', 'call', 'calli_r', 'calli_m', 'callf']),))   # patched later
+            i += 1
+            continue
+        if r < 0.15:
+            code.append(('jmpi',))
+            i += 1
+            continue
+        if r < 0.17 and i < body_len - 4:
+            # LOOP / LOOPE / LOOPNE back over a few ALU instructions (not on ECX), JECXZ forward
+            c = rnd.randrange(4)
+            if c < 3:
+                inner = b''.join(b'\x83' + modrm(3, rnd.choice([0, 5, 6]), rnd.choice([0, 2, 3, 6, 7])) +
+                                 bytes([rnd.getrandbits(8)]) for _ in range(rnd.randrange(1, 3)))
+                loop = inner + bytes([[0xe2, 0xe1, 0xe0][c]])
+                code.append(b'\xb9' + struct.pack('<I', rnd.randrange(1, 5)) + loop + bytes([(-(len(loop) + 1)) & 0xff]))
+            else:
+                b, dd = one(depth)
+                if dd:
+                    b = b'\x90'
+                code.append(b'\xe3' + bytes([len(b)]) + b)
+            i += 2
+            continue
+        b, dd = one(depth)
+        depth += dd
+        code.append(b)
+        i += 1
+    for _ in range(depth):
+        code.append(bytes([0x58 + rnd.choice(REGS)]))
+    return code
+
+prog = bytearray()
+def emit(b):
+    prog.extend(b)
+
+# segments, stack, the buffer, the registers
+emit(b'\xb8\x18\x00\x00\x00')                      # mov eax, 0x18
+for sreg in (0, 2, 3, 4, 5):
+    emit(b'\x8e' + modrm(3, sreg, 0))              # mov es/ss/ds/fs/gs, ax
+emit(b'\xbc' + struct.pack('<I', 0x80000))         # mov esp, 0x80000
+emit(b'\xbd' + struct.pack('<I', BUF))             # mov ebp, BUF
+for r in REGS:
+    emit(bytes([0xb8 + r]) + struct.pack('<I', rnd.getrandbits(32)))
+emit(b'\xc7\x05' + struct.pack('<II', COUNTER, iterations))   # mov dword [COUNTER], n
+slot_at = len(prog) + 6
+emit(b'\xc7\x05' + struct.pack('<II', BUF + 0x2000, 0))   # mov dword [SLOT], sub (patched)
+top = len(prog)
+calls, abs_calls, slot_inits = [], [], []
+SLOT = BUF + 0x2000      # the subroutine's address, for CALL [m] (beyond what the random stores reach)
+for item in body():
+    if isinstance(item, tuple):
+        kind = item[0]
+        if kind == 'call':
+            calls.append((len(prog), 'sub'))
+            emit(b'\xe8\x00\x00\x00\x00')
+        elif kind == 'callf':
+            calls.append((len(prog), 'fsub'))
+            emit(b'\xe8\x00\x00\x00\x00')
+        elif kind == 'calli_r':
+            abs_calls.append(len(prog) + 1)
+            emit(b'\xba\x00\x00\x00\x00\xff\xd2')            # mov edx, sub; call edx
+        elif kind == 'calli_m':
+            emit(b'\xff\x95' + struct.pack('<I', SLOT - BUF))   # call [ebp + SLOT - BUF]
+        else:
+            at = len(prog)
+            emit(b'\xba' + struct.pack('<I', BASE + at + 7) + b'\xff\xe2')   # mov edx, next; jmp edx
+    else:
+        emit(item)
+emit(b'\xff\x0d' + struct.pack('<I', COUNTER))     # dec dword [COUNTER]
+emit(b'\x0f\x85' + struct.pack('<i', top - (len(prog) + 6)))   # jnz top
+# the registers and flags into RESULT
+for i, r in enumerate(REGS + [4, 5]):
+    emit(b'\x89' + modrm(0, r, 5) + struct.pack('<I', RESULT + 4 * i))
+emit(b'\x9c')                                      # pushfd
+emit(b'\x8f\x05' + struct.pack('<I', RESULT + 32))   # pop dword [RESULT+32]
+emit(b'\xfa\xf4\xeb\xfd')                          # cli; hlt; jmp hlt
+# the subroutine: a few instructions, no stack change
+sub = len(prog)
+for _ in range(rnd.randrange(3, 12)):
+    b, dd = one(0)
+    emit(b if not dd else b'\x90')
+emit(b'\xc3')
+# a subroutine with a frame: ENTER's work by hand, locals through EBP, LEAVE
+fsub = len(prog)
+emit(b'\x55\x89\xe5\x83\xec\x08')                     # push ebp; mov ebp, esp; sub esp, 8
+for _ in range(rnd.randrange(2, 6)):
+    emit(rnd.choice([b'\x89\x45\xfc', b'\x89\x7d\xf8', b'\x03\x7d\xfc', b'\x2b\x4d\xf8', b'\x31\xcb',
+                     b'\x05' + imm(4), b'\x69\xd1' + imm(4), b'\xd3\xe6', b'\x8b\x5d\xfc', b'\x66\x89\x45\xfa']))
+emit(rnd.choice([b'\xc9', b'\x66\xc9']) if False else b'\xc9')   # leave
+emit(b'\xc3')
+for at, which in calls:
+    struct.pack_into('<i', prog, at + 1, (sub if which == 'sub' else fsub) - (at + 5))
+for at in abs_calls:
+    struct.pack_into('<I', prog, at, BASE + sub)
+struct.pack_into('<I', prog, slot_at, BASE + sub)
+open(out, 'wb').write(prog)
+print(f"{out}: {len(prog)} bytes, seed {seed}, {iterations} iterations of {body_len}")

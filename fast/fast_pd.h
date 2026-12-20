@@ -47,6 +47,14 @@ struct pd_block {
 	u32 ep;                    /* pd_ep when the code was last found unchanged */
 	u16 dlo, dhi;              /* code bytes [dlo, dhi) stored to by uops since, when pd_ep was dep */
 	u32 dep;
+#ifdef FAST_JIT
+	void *jit;                 /* the recompiler's code for the uops (fast_jit.h), when jit_gen is its */
+	unsigned jit_gen;
+	uword jit_spmask;          /* the stack size it was compiled for */
+	u16 jit_hits;              /* runs before it was compiled */
+	u8 jit_segs;               /* segments it reads through (a null one: not run) */
+	u8 jit_done;               /* compiled already (or not worth it) */
+#endif
 	struct pd_uop u[];
 };
 #define PD_CODE(bk) ((const u8 *) ((bk)->u + (bk)->n))
@@ -105,8 +113,14 @@ static struct pd_block *pd_cur;    /* the block running (a global: no register f
 enum { PD_LIST(PD_ENUM) PD_N };
 #undef PD_ENUM
 
+#ifdef FAST_JIT
+static unsigned jit_gen;
+#endif
 static void pd_flush(void)
 {
+#ifdef FAST_JIT
+	jit_gen++;   /* (the blocks' code goes with them) */
+#endif
 	memset(pd_hash, 0, sizeof(*pd_hash) * PD_HASH);
 	memset(pd_codeln, 0, (pd_ram >> 12) * sizeof(*pd_codeln));
 	memset(pd_lnblk, 0, (pd_ram >> 7) * sizeof(*pd_lnblk));
@@ -154,6 +168,21 @@ static bool pd_init(CPUI386 *cpu)
 	return true;
 }
 
+
+/* RAM written outside the uops (tiny386, fast_ops.h, DMA): a line with blocks' code there has them all compared
+ * before they run again (pd_ep). (A uop's store marks the blocks it wrote instead: pd_wrote.) */
+static void fast_ram_written(uint32_t addr, uint32_t n)
+{
+	if (!pd_codeln || !n || addr >= pd_ram)
+		return;
+	uint32_t a = addr >> 7, e = (n > pd_ram - addr ? pd_ram - 1 : addr + n - 1) >> 7;
+	for (; a <= e; a++)
+		if (pd_codeln[a >> 5] >> (a & 31) & 1) {
+			pd_ep++;
+			return;
+		}
+}
+void cpu_ram_written(uint32_t addr, uint32_t n) { fast_ram_written(addr, n); }
 
 static inline unsigned pd_hash_of(const u8 *host) { return ((uintptr_t) host ^ ((uintptr_t) host >> 13)) & (PD_HASH - 1); }
 
@@ -653,6 +682,12 @@ static size_t pd_decode(CPUI386 *cpu, struct pd_block *bk, const u8 *host, const
 	const u8 *p = host;
 	int n = 0;
 	bool stop = false;
+#ifdef FAST_JIT
+	bk->jit = NULL;
+	bk->jit_gen = 0;   /* (pd_flush made jit_gen 1 or more: jit_enter starts its count) */
+	bk->jit_hits = 0;
+	bk->jit_done = 0;
+#endif
 	while (n < PD_MAX - 1 && !stop && (uintptr_t) p < (uintptr_t) lim && p - host < PD_MAXB - 15) {
 		struct pd_uop *u = &bk->u[n];
 		int hi;
@@ -807,6 +842,10 @@ static bool pd_patch(CPUI386 *cpu, struct pd_block *bk)
 	}
 	memcpy((u8 *) PD_CODE(bk) + bk->dlo, bk->host + bk->dlo, bk->dhi - bk->dlo);
 	bk->dhi = 0;
+#ifdef FAST_JIT
+	bk->jit = NULL;   /* (other uops now) */
+	bk->jit_gen = 0;
+#endif
 	return true;
 }
 

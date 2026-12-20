@@ -91,6 +91,9 @@ typedef struct {
 	const char *cmdline;
 	int enable_serial;
 	int full_update;
+	/* set by writes to the VGA (its memory, its ports, VBE's): what the screen shows may have changed (a
+	   platform that shows frames only then clears it) */
+	volatile int vga_dirty;
 } PC;
 
 // if filled by ini_parse(), all strings are malloc'd

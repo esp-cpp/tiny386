@@ -1,0 +1,22 @@
+# rv32bench: tiny386 under QEMU's RISC-V machine
+
+The ESP32 build's machine (the fast path, its pre-decoded blocks, the recompiler with
+`-DFAST_JIT`) as a bare-metal RV32 program for `qemu-system-riscv32 -M virt`, its files
+through semihosting. The clock is made of instructions (and of idle steps), so a run is
+the same every time: runs with and without the recompiler can be compared exactly.
+
+    CC=riscv32-esp-elf-gcc ./build.sh                          # -> bench.elf
+    OUT=bench-jit.elf ./build.sh -DFAST_JIT                    # with the recompiler
+    ./run.sh machine.ini 60 frame.raw                          # 60 M instructions
+    ELF=bench-jit.elf EXTRA="TRACE=5000000" ./run.sh machine.ini 60   # state every 5 M
+    python3 fb2png.py frame.raw frame.png
+
+Random programs: `gen_rand32.py` writes one (a "kernel" for linuxstart: it loops over random instructions,
+stores its registers and flags and halts), `difftest.sh <seed> <count>` runs each with and without the
+recompiler and compares RAM, frame and registers (`BIOS=` the folder with bios.bin, vgabios.bin and
+linuxstart.bin from tiny386's release). `-DJIT_EXIT_STATS` counts why the compiled code returned, and
+`JITDUMP=1` (in EXTRA) writes it to jit.bin (`riscv32-esp-elf-objdump -b binary -m riscv:rv32 -D jit.bin`).
+
+It prints the RAM's and the frame's hashes at the end (the RAM without 0xa0000-0x100000,
+where tiny386 keeps its own structures), and with -DFAST_JIT the recompiler's counts.
+Timings under QEMU say little about a chip: its fence.i drops QEMU's translations.
