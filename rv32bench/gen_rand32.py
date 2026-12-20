@@ -81,7 +81,7 @@ def one(depth):
     sz = rnd.choice([1, 2, 4, 4, 4])
     p = size_prefix(sz)
     w = 0 if sz == 1 else 1
-    k = rnd.randrange(34)
+    k = rnd.randrange(35)
     if k == 0:   # mov r, imm
         r = reg_for(sz)
         return p + bytes([(0xb0 if sz == 1 else 0xb8) + r]) + imm(sz), 0
@@ -204,6 +204,15 @@ def one(depth):
         if rnd.random() < 0.2:
             return b'', 0   # (16-bit: below, as a pair)
         return pre + b'\xff' + m, 1
+    if k == 30:  # SHLD SHRD by an immediate (16 and 32 bits)
+        if sz == 1:
+            sz, p = 4, size_prefix(4)
+        r = rnd.choice(REGS)
+        if rnd.random() < 0.6:
+            pre, m = b'', modrm(3, r, rnd.choice(REGS))
+        else:
+            pre, m = mem_operand(r)
+        return pre + p + b'\x0f' + rnd.choice([b'\xa4', b'\xac']) + m + bytes([rnd.choice([0, 1, 2, 7, 15, 16, 17, 31])]), 0
     if k in (28, 29):  # ALU with the carry (more of them)
         op = rnd.choice([0x10, 0x18])
         if rnd.random() < 0.5:
