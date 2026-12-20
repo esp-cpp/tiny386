@@ -3,7 +3,7 @@
 # without the recompiler (bench.elf, bench-jit.elf: build.sh first); prints each seed's result, the different ones
 # kept in fail-<seed>/
 R=$(cd "$(dirname "$0")" && pwd)
-W=${W:-$R/work}
+W=${W:-$R/work-$1}
 mkdir -p $W
 BIOS=${BIOS:?BIOS=<the folder with bios.bin, vgabios.bin, linuxstart.bin>}
 cp $BIOS/bios.bin $BIOS/vgabios.bin $BIOS/linuxstart.bin $W/

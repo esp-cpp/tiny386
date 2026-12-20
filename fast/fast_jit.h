@@ -35,7 +35,6 @@ void jit_code_sync(void *code, size_t bytes);
 #define JIT_CODE_SIZE (512 << 10)  /* memory for code; when full, all goes */
 #endif
 #define JIT_BLOCK_MOST (16 << 10)  /* code for one block at most */
-#define JIT_PROLOGUE 29            /* its instructions: a chained jump enters after them */
 
 /* fast_exec's state for the code, and what the code leaves */
 struct jit_run {
@@ -55,6 +54,7 @@ struct jit_run {
 static u32 *jit_code, *jit_free, *jit_exit;   /* the code, its free part, the shared exit */
 static u32 *jit_slow[2][2];   /* the shared jumps (jit_slow_stub), by code16 and a 16-bit stack */
 static u32 *jit_first;        /* the first block's code (after the shared parts) */
+static u32 *jit_entry;        /* the shared entry (jit_enter's call: the frame, the registers, the block's code) */
 /* jit_gen (fast_pd.h): +1 when all code goes (pd_flush too); a block's code is valid while its jit_gen is it */
 static bool jit_failed;
 
@@ -191,7 +191,9 @@ struct jit_ctx {
 	struct jit_buf b;
 	CPUI386 *cpu;
 	struct pd_block *bk;
-	u32 *start;            /* the block's code (its uops after JIT_PROLOGUE instructions) */
+	u32 *start;            /* the block's code */
+	uintptr_t ipd;         /* ipd when compiled (16-bit code's jumps: their targets for it) */
+	bool flat;             /* ES SS DS based at 0 when compiled: their accesses without the base (JIT_FLAT) */
 	int sp16;              /* compiled for a 16-bit stack */
 	int k;                 /* the uop's index: an exit before it returns k */
 	uword sp_mask;
@@ -201,10 +203,17 @@ struct jit_ctx {
 	enum { KS_NONE, KS_SUB, KS_ADD, KS_LOGIC, KS_INCDEC, KS_ZS } ks;   /* KS_ZS: only ZF, SF known (dst) */
 	int cc_op;             /* cc.op and cc.mask the code stored last (-1: unknown) */
 	int cc_mask;
-	/* stores the TLB's jtag didn't have: checked out of the way, after the block's code (jit_cold_flush) */
+	/* out of the way, after the block's code (jit_cold_flush): the checks of stores the TLB's jtag didn't have,
+	 * the exits (by uop: a branch to one), the jumps' shared part (li, la, jal) */
 #define JIT_COLD_MOST 96
 	struct { u32 *br, *back; u8 k, d; } cold[JIT_COLD_MOST];
 	int ncold;
+	struct { u32 *br; u8 f3, a, b, k; } xbr[JIT_COLD_MOST];
+	int nx;
+	struct { u32 *br; u8 f3, a, b, item; } jbr[JIT_COLD_MOST];
+	int nj;
+	struct { const u8 *t; struct pd_block *const *lk; } jitem[PD_MAX];
+	int nji;
 };
 
 /* to the shared exit, a0 = k */
@@ -215,12 +224,38 @@ static void jit_exit_k(struct jit_ctx *c, int k)
 	je(jb, rv_jal(R_ZERO, (int) ((uintptr_t) jit_exit - (uintptr_t) jb->p)));
 }
 
-/* an exit before the uop if the branch (f3, a, b) is taken (it skips the exit otherwise) */
+/* an exit before the uop if the branch (f3, a, b) is taken: a branch to its exit after the block's code */
 static void jit_exit_if(struct jit_ctx *c, int f3, int a, int b)
 {
 	struct jit_buf *jb = &c->b;
-	je(jb, rv_b(f3 ^ 1, a, b, 12));
-	jit_exit_k(c, c->k);
+	if (c->nx < JIT_COLD_MOST && jb->p < jb->end) {
+		c->xbr[c->nx].br = jb->p;
+		c->xbr[c->nx].f3 = f3;
+		c->xbr[c->nx].a = a;
+		c->xbr[c->nx].b = b;
+		c->xbr[c->nx].k = c->k;
+		c->nx++;
+		je(jb, 0);
+	} else {
+		jb->full = true;
+	}
+}
+
+/* a branch (f3, a, b) to a jump's shared part (jitem i) after the block's code */
+static void jit_jump_if(struct jit_ctx *c, int i, int f3, int a, int b)
+{
+	struct jit_buf *jb = &c->b;
+	if (c->nj < JIT_COLD_MOST && jb->p < jb->end) {
+		c->jbr[c->nj].br = jb->p;
+		c->jbr[c->nj].f3 = f3;
+		c->jbr[c->nj].a = a;
+		c->jbr[c->nj].b = b;
+		c->jbr[c->nj].item = i;
+		c->nj++;
+		je(jb, 0);
+	} else {
+		jb->full = true;
+	}
 }
 
 /* call a C helper with a0 = cpu (it may change any caller-saved register; a1 is the caller's) */
@@ -276,7 +311,7 @@ static u32 *jit_slow_stub(struct jit_buf *jb, int code16, int sp16)
 	LW(R_T2, R_T0, (int) offsetof(struct pd_block, jit) + 4 * sp16);
 	jfix_branch(jb, &f, BEQ, R_T2, R_ZERO);              /* no code (yet) */
 	SW(R_T0, R_S5, RUN(bk));
-	JALR(R_ZERO, R_T2, JIT_PROLOGUE * 4);
+	JALR(R_ZERO, R_T2, 0);
 	/* the lookup (the jump's target and slot kept over the call) */
 	jfix_bind(jb, &nf);
 	SW(R_A3, R_SP, 0);
@@ -322,46 +357,59 @@ static void jit_jump_to(struct jit_ctx *c, int m, struct pd_block *const *lk, co
 	const uintptr_t pg = (uintptr_t) c->bk->host & ~(uintptr_t) 0xfff;
 	const bool near = ((uintptr_t) t & ~(uintptr_t) 0xfff) == pg && ((uintptr_t) t & 0xfff) < 0x1000 - 15 - PD_MAXB;
 	if (m) ADDI(R_S6, R_S6, -m);
-	if (near && t == c->bk->host) {
-		const int back = (int) ((uintptr_t) (c->start + JIT_PROLOGUE) - (uintptr_t) jb->p);
+	if (!near || c->nji >= PD_MAX) {
+		jit_li(jb, R_A3, (u32) (uintptr_t) t);
+		jit_la(jb, R_A1, lk);
+		je(jb, rv_jal(R_ZERO, (int) ((uintptr_t) jit_slow[c->bk->code16][c->sp16] - (uintptr_t) jb->p)));
+		return;
+	}
+	/* (the shared part after the block's code) */
+	const int i = c->nji++;
+	c->jitem[i].t = t;
+	c->jitem[i].lk = lk;
+	if (t == c->bk->host) {
+		const int back = (int) ((uintptr_t) c->start - (uintptr_t) jb->p);
 		if (back >= -4096) {
 			je(jb, rv_b(BGE, R_S6, R_ZERO, back));
+			jit_jump_if(c, i, BEQ, R_ZERO, R_ZERO);
 		} else {
-			je(jb, rv_b(BLT, R_S6, R_ZERO, 8));
-			je(jb, rv_jal(R_ZERO, back - 4));
+			jit_jump_if(c, i, BLT, R_S6, R_ZERO);
+			je(jb, rv_jal(R_ZERO, back));
 		}
-	} else if (near) {
-		struct jit_fixes f = { .n = 0 };
-		jfix_branch(jb, &f, BLT, R_S6, R_ZERO);
-		jit_lw_abs(jb, R_T0, lk);
-		jfix_branch(jb, &f, BEQ, R_T0, R_ZERO);
-		LW(R_T2, R_T0, (int) offsetof(struct pd_block, ep));
-		jfix_branch(jb, &f, BNE, R_T2, R_S7);
-		LBU(R_T2, R_T0, (int) offsetof(struct pd_block, jit_segs));
-		AND(R_T2, R_T2, R_S9);
-		jfix_branch(jb, &f, BNE, R_T2, R_ZERO);
-		LW(R_T2, R_T0, (int) offsetof(struct pd_block, jit) + 4 * c->sp16);
-		jfix_branch(jb, &f, BEQ, R_T2, R_ZERO);
-		SW(R_T0, R_S5, RUN(bk));
-		JALR(R_ZERO, R_T2, JIT_PROLOGUE * 4);
-		jfix_bind(jb, &f);
+		return;
 	}
-	jit_li(jb, R_A3, (u32) (uintptr_t) t);
-	jit_la(jb, R_A1, lk);
-	je(jb, rv_jal(R_ZERO, (int) ((uintptr_t) jit_slow[c->bk->code16][c->sp16] - (uintptr_t) jb->p)));
+	jit_jump_if(c, i, BLT, R_S6, R_ZERO);
+	jit_lw_abs(jb, R_T0, lk);
+	jit_jump_if(c, i, BEQ, R_T0, R_ZERO);
+	LW(R_T2, R_T0, (int) offsetof(struct pd_block, ep));
+	jit_jump_if(c, i, BNE, R_T2, R_S7);
+	LBU(R_T2, R_T0, (int) offsetof(struct pd_block, jit_segs));
+	AND(R_T2, R_T2, R_S9);
+	jit_jump_if(c, i, BNE, R_T2, R_ZERO);
+	LW(R_T2, R_T0, (int) offsetof(struct pd_block, jit) + 4 * c->sp16);
+	jit_jump_if(c, i, BEQ, R_T2, R_ZERO);
+	SW(R_T0, R_S5, RUN(bk));
+	JALR(R_ZERO, R_T2, 0);
 }
 
 static void jit_rel_target(struct jit_ctx *c, const u8 *nx, s32 d);
 
-/* a relative jump (PD_REL16, PD_REL32) from the next instruction (at host nx) by d */
+/* a relative jump (PD_REL16, PD_REL32) from the next instruction (at host nx) by d. 16-bit code's wraps at 64K:
+ * its target for the ipd it was compiled with, when ipd is that (else computed) */
 static void jit_jump_rel(struct jit_ctx *c, int m, struct pd_block *const *lk, const u8 *nx, s32 d)
 {
+	struct jit_buf *jb = &c->b;
 	if (!c->bk->code16) {
 		jit_jump_to(c, m, lk, nx + d);
-	} else {
-		jit_rel_target(c, nx, d);
-		jit_jump(c, m, lk);
+		return;
 	}
+	struct jit_fixes f = { .n = 0 };
+	jit_li(jb, R_T3, (u32) c->ipd);
+	jfix_branch(jb, &f, BNE, R_S8, R_T3);
+	jit_jump_to(c, m, lk, (const u8 *) (c->ipd + (((uintptr_t) nx - c->ipd + (u32) d) & 0xffff)));
+	jfix_bind(jb, &f);
+	jit_rel_target(c, nx, d);
+	jit_jump(c, m, lk);
 }
 
 /* ---- the guest's registers in CPUI386 */
@@ -437,14 +485,24 @@ static void jit_ea(struct jit_ctx *c, const struct pd_uop *u, int d)
 	if (u->ams == 16) { SLLI(d, d, 16); SRLI(d, d, 16); }
 }
 
+/* segments' bit in jit_segs and the null-segment mask: code that takes ES SS DS's bases to be 0; set in a run's
+ * mask when one isn't */
+#define JIT_FLAT 0x80
+#define JIT_FLAT_SEGS ((1 << SEG_ES) | (1 << SEG_SS) | (1 << SEG_DS))
+
 /* host address of a guest access (segment sg, offset in off) into d, as PD_PTR: through the TLB, or an exit.
  * A store checks pd_codeln too (PD_WROTE: one to a line with blocks' code goes to the handler). */
 static void jit_ptr(struct jit_ctx *c, int d, int sg, int off, int size, bool wr)
 {
 	struct jit_buf *jb = &c->b;
 	c->segs |= 1u << sg;
-	LW(R_T5, R_S0, OFF(seg[sg].base));
-	ADD(R_T5, R_T5, off);                    /* t5: linear */
+	if (c->flat && (JIT_FLAT_SEGS >> sg & 1)) {
+		c->segs |= JIT_FLAT;
+		MV(R_T5, off);                       /* t5: linear (the segment's base 0) */
+	} else {
+		LW(R_T5, R_S0, OFF(seg[sg].base));
+		ADD(R_T5, R_T5, off);                /* t5: linear */
+	}
 	SRLI(R_T4, R_T5, 12);
 	ANDI(R_T4, R_T4, FTLB_N - 1);
 	SLLI(R_T4, R_T4, 4);
@@ -474,7 +532,7 @@ static void jit_ptr(struct jit_ctx *c, int d, int sg, int off, int size, bool wr
 static void jit_cold_flush(struct jit_ctx *c, bool over)
 {
 	struct jit_buf *jb = &c->b;
-	if (!c->ncold) return;
+	if (!c->ncold && !c->nx && !c->nj) return;
 	u32 *jump = NULL;
 	if (over) { jump = jb->p; je(jb, 0); }
 	for (int i = 0; i < c->ncold; i++) {
@@ -508,6 +566,38 @@ static void jit_cold_flush(struct jit_ctx *c, bool over)
 		c->k = k0;
 	}
 	c->ncold = 0;
+	/* the jumps' shared parts, each for its branches */
+	for (int i = 0; i < c->nji; i++) {
+		u32 *const at = jb->p;
+		bool used = false;
+		for (int j = 0; j < c->nj; j++) {
+			if (c->jbr[j].item != i) continue;
+			const int off = (int) ((uintptr_t) at - (uintptr_t) c->jbr[j].br);
+			if (off >= 4096) jb->full = true;
+			else *c->jbr[j].br = rv_b(c->jbr[j].f3, c->jbr[j].a, c->jbr[j].b, off);
+			used = true;
+		}
+		if (!used) continue;
+		jit_li(jb, R_A3, (u32) (uintptr_t) c->jitem[i].t);
+		jit_la(jb, R_A1, c->jitem[i].lk);
+		je(jb, rv_jal(R_ZERO, (int) ((uintptr_t) jit_slow[c->bk->code16][c->sp16] - (uintptr_t) jb->p)));
+	}
+	c->nj = c->nji = 0;
+	/* the exits, one for each uop's branches */
+	for (int i = 0; i < c->nx; i++) {
+		if (!c->xbr[i].br) continue;
+		const int k = c->xbr[i].k;
+		u32 *const at = jb->p;
+		for (int j = i; j < c->nx; j++) {
+			if (!c->xbr[j].br || c->xbr[j].k != k) continue;
+			const int off = (int) ((uintptr_t) at - (uintptr_t) c->xbr[j].br);
+			if (off >= 4096) jb->full = true;
+			else *c->xbr[j].br = rv_b(c->xbr[j].f3, c->xbr[j].a, c->xbr[j].b, off);
+			c->xbr[j].br = NULL;
+		}
+		jit_exit_k(c, k);
+	}
+	c->nx = 0;
 	if (jump && !jb->full) *jump = rv_jal(R_ZERO, (int) ((uintptr_t) jb->p - (uintptr_t) jump));
 }
 
@@ -1183,7 +1273,7 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 }
 
 /* compile bk's uops (from the first, as far as known ones go): bk->jit, or bk->jit_done if not worth it */
-static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask)
+static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintptr_t ipd, bool flat)
 {
 	const int sp16 = sp_mask != 0xffffffffu;
 	bk->jit_done |= 1 << sp16;
@@ -1198,6 +1288,23 @@ static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask)
 		ADDI(R_SP, R_SP, 64);
 		JALR(R_ZERO, R_RA, 0);
 		jit_exit = jit_code;
+		/* the shared entry: the frame, the pointers the code keeps, then the block's code (a2) */
+		jit_entry = jb->p;
+		ADDI(R_SP, R_SP, -64);
+		for (int r = 0; r < 13; r++) SW(r == 0 ? R_RA : r <= 2 ? R_S0 + r - 1 : R_S2 + r - 3, R_SP, 60 - 4 * r);
+		MV(R_S0, R_A0);
+		MV(R_S5, R_A1);
+		jit_lw_abs(jb, R_S1, &ftlb);
+		LW(R_S2, R_S0, OFF(phys_mem));
+		jit_lw_abs(jb, R_S3, &pd_codeln);
+		jit_lw_abs(jb, R_S4, &pd_ram);
+		LW(R_S6, R_S5, RUN(steps));
+		LW(R_S7, R_S5, RUN(ep));
+		LW(R_S8, R_S5, RUN(ipd));
+		LW(R_S9, R_S5, RUN(nullsegs));
+		LW(R_S10, R_S5, RUN(win_lo));
+		LW(R_S11, R_S5, RUN(win_len));
+		JALR(R_ZERO, R_A2, 0);
 		for (int k16 = 0; k16 < 2; k16++)
 			for (int s16 = 0; s16 < 2; s16++) jit_slow[k16][s16] = jit_slow_stub(jb, k16, s16);
 		if (eb.full) { jit_failed = true; return; }
@@ -1215,25 +1322,9 @@ static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask)
 		bk->jit_segs = 0;
 	}
 	struct jit_ctx c = { .b = { jit_free, jit_free + JIT_BLOCK_MOST / 4, false }, .cpu = cpu, .bk = bk,
-			     .start = jit_free, .sp16 = sp16, .sp_mask = sp_mask, .ks = KS_NONE, .cc_op = -1,
-			     .cc_mask = -1 };
+			     .start = jit_free, .ipd = ipd, .flat = flat, .sp16 = sp16, .sp_mask = sp_mask, .ks = KS_NONE,
+			     .cc_op = -1, .cc_mask = -1 };
 	struct jit_buf *jb = &c.b;
-	/* the frame, the pointers the code keeps (JIT_PROLOGUE instructions: a chained jump enters after) */
-	ADDI(R_SP, R_SP, -64);
-	for (int r = 0; r < 13; r++) SW(r == 0 ? R_RA : r <= 2 ? R_S0 + r - 1 : R_S2 + r - 3, R_SP, 60 - 4 * r);
-	MV(R_S0, R_A0);
-	MV(R_S5, R_A1);
-	jit_lw_abs(jb, R_S1, &ftlb);
-	LW(R_S2, R_S0, OFF(phys_mem));
-	jit_lw_abs(jb, R_S3, &pd_codeln);
-	jit_lw_abs(jb, R_S4, &pd_ram);
-	LW(R_S6, R_S5, RUN(steps));
-	LW(R_S7, R_S5, RUN(ep));
-	LW(R_S8, R_S5, RUN(ipd));
-	LW(R_S9, R_S5, RUN(nullsegs));
-	LW(R_S10, R_S5, RUN(win_lo));
-	LW(R_S11, R_S5, RUN(win_len));
-	if (jb->p - jit_free != JIT_PROLOGUE) { jit_failed = true; return; }   /* (a mistake: no recompiler) */
 	int k, done = 0;
 	for (k = 0; k < bk->n && !jb->full && !c.dead; k++) {
 		const struct pd_uop *u = &bk->u[k];
@@ -1246,8 +1337,11 @@ static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask)
 			break;
 		}
 		done = k + 1;
-		/* (the stores' checks before their branches would be too far) */
-		if (c.ncold && (uintptr_t) jb->p - (uintptr_t) c.cold[0].br > 1024) jit_cold_flush(&c, !c.dead);
+		/* (the cold parts before their branches would be too far) */
+		const u32 *oldest = c.ncold ? c.cold[0].br : NULL;
+		if (c.nx && (!oldest || c.xbr[0].br < oldest)) oldest = c.xbr[0].br;
+		if (c.nj && (!oldest || c.jbr[0].br < oldest)) oldest = c.jbr[0].br;
+		if (oldest && (uintptr_t) jb->p - (uintptr_t) oldest > 1024) jit_cold_flush(&c, !c.dead);
 	}
 	if (done < 2 || jb->full) return;   /* (too little for a call to be worth it) */
 	if (!c.dead) {
@@ -1277,6 +1371,8 @@ const int jit_pd_n = PD_N;
 static inline int jit_enter(CPUI386 *cpu, struct pd_block *bk, struct jit_run *r)
 {
 	const int sp16 = r->sp_mask0 != 0xffffffffu;
+	/* (the segments' bases don't change while the code runs: it loads none) */
+	if (cpu->seg[SEG_ES].base | cpu->seg[SEG_SS].base | cpu->seg[SEG_DS].base) r->nullsegs |= JIT_FLAT;
 	if (bk->jit_gen != jit_gen) {
 		bk->jit[0] = bk->jit[1] = NULL;
 		bk->jit_gen = jit_gen;
@@ -1286,13 +1382,13 @@ static inline int jit_enter(CPUI386 *cpu, struct pd_block *bk, struct jit_run *r
 	}
 	if (!bk->jit[sp16]) {
 		if ((bk->jit_done >> sp16 & 1) || ++bk->jit_hits < JIT_HOT) return 0;
-		jit_compile(cpu, bk, r->sp_mask0);
+		jit_compile(cpu, bk, r->sp_mask0, r->ipd, !(r->nullsegs & JIT_FLAT));
 		if (!bk->jit[sp16]) return 0;
 	}
 	if (r->nullsegs & bk->jit_segs) return 0;
 	const int steps = r->steps;
 	r->ep = pd_ep;
-	const int k = ((int (*)(CPUI386 *, struct jit_run *)) bk->jit[sp16])(cpu, r);
+	const int k = ((int (*)(CPUI386 *, struct jit_run *, void *)) jit_entry)(cpu, r, bk->jit[sp16]);
 	jit_st.calls++;
 	jit_st.ran += steps - r->steps + (k > 0 ? k : 0);
 #ifdef JIT_EXIT_STATS
