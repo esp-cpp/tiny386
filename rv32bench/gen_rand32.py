@@ -22,10 +22,15 @@ rnd = random.Random(seed)
 #  seg: its own GDT, DS ES based at 0x1000, SS at 0x2000, FS GS null; segment overrides on memory operands
 #  stack16: SS a 16-bit stack (SP), based at 0x70000
 #  paging: 4 KB pages, the data buffer's linear pages on other physical pages (0x500000)
+#  code16: the body is 16-bit code (CS based at the program), SS and ES a 16-bit segment at the buffer (BP 0),
+#     16-bit addressing ([bp+d], [bp+si+d]), 16-bit pushes, CALL RET LOOP JCXZ (code16 leaves out seg, stack16)
 if env == 'random':
-    ENV = {e for e in ('seg', 'stack16', 'paging') if rnd.random() < 0.5}
+    ENV = {e for e in ('seg', 'stack16', 'paging', 'code16') if rnd.random() < 0.5}
 else:
     ENV = set(env.split('+')) - {'flat'}
+if 'code16' in ENV:
+    ENV -= {'seg', 'stack16'}
+W16 = 'code16' in ENV
 
 BASE = 0x100000
 BUF = 0x200000       # EBP: the data buffer
@@ -41,6 +46,14 @@ def mem_operand(reg):
     """a memory operand through EBP: [ebp+d8], [ebp+d32], or [ebp+esi*4+d8] (esi masked before); with seg, an
     override (DS ES SS: the instruction then starts with it, so it goes before any prefix: returned in pre)"""
     k = rnd.randrange(3)
+    if W16:
+        # [bp+d8], [bp+d16], [bp+si+d8] (si masked first); SS by default, or ES (the same segment)
+        over = rnd.choice([b'', b'', b'\x26', b'\x36'])
+        if k == 0:
+            return over, modrm(1, reg, 6) + bytes([rnd.randrange(0, 120)])
+        if k == 1:
+            return over, modrm(2, reg, 6) + struct.pack('<H', rnd.randrange(0, 0x1000))
+        return b'\x83\xe6\x1f' + over, modrm(1, reg, 2) + bytes([rnd.randrange(0, 120)])
     over = b''
     if 'stack16' in ENV:
         over = rnd.choice([b'\x3e', b'\x26'])   # (SS's limit is 64K: the buffer through DS, ES)
@@ -53,6 +66,8 @@ def mem_operand(reg):
     return b'\x83\xe6\x1f' + over, modrm(1, reg, 4) + bytes([(2 << 6) | (6 << 3) | 5, rnd.randrange(0, 120)])
 
 def size_prefix(sz):
+    if W16:
+        return b'\x66' if sz == 4 else b''
     return b'\x66' if sz == 2 else b''
 
 def imm(sz):
@@ -112,7 +127,7 @@ def one(depth):
         if c == 0:
             return bytes([0x50 + rnd.choice(REGS + [5])]), 1
         if c == 1:
-            return b'\x68' + imm(4), 1
+            return b'\x68' + imm(2 if W16 else 4), 1
         return b'\x6a' + bytes([rnd.getrandbits(8)]), 1
     if k == 12:  # POP
         if depth <= 0:
@@ -166,6 +181,7 @@ def one(depth):
         return pre + p + bytes([0xf6 + w]) + m, 0
     if k == 24:  # IMUL r, r/m; IMUL r, r/m, imm
         p = rnd.choice([b'', b'', b'\x66'])
+        wide = (p == b'') != W16   # (32-bit operands)
         r = rnd.choice(REGS)
         if rnd.random() < 0.5:
             pre, m = b'', modrm(3, r, rnd.choice(REGS))
@@ -176,7 +192,7 @@ def one(depth):
             return pre + p + b'\x0f\xaf' + m, 0
         if c == 1:
             return pre + p + b'\x6b' + m + bytes([rnd.getrandbits(8)]), 0
-        return pre + p + b'\x69' + m + (imm(2) if p else imm(4)), 0
+        return pre + p + b'\x69' + m + (imm(4) if wide else imm(2)), 0
     if k == 25:  # CLC STC CMC CLD STD
         return bytes([rnd.choice([0xf8, 0xf9, 0xf5, 0xfc, 0xfd])]), 0
     if k == 26:  # CBW CWDE CWD CDQ
@@ -202,6 +218,8 @@ def one(depth):
         if depth <= 0:
             return b'\x90', 0
         r = rnd.choice(REGS)
+        if W16:   # (32-bit addressing: [esp+d8], SP's slots of 2 bytes)
+            return b'\x67' + rnd.choice([b'\x8b', b'\x89']) + modrm(1, r, 4) + b'\x24' + bytes([2 * rnd.randrange(depth)]), 0
         return rnd.choice([b'\x8b', b'\x89']) + modrm(1, r, 4) + b'\x24' + bytes([4 * rnd.randrange(depth)]), 0
     return b'\x90', 0
 
@@ -225,6 +243,8 @@ def body():
             blob = b''.join(seq)
             if len(blob) < 128:
                 code.append(bytes([0x70 + cc, len(blob)]) + blob)
+            elif W16:
+                code.append(b'\x0f' + bytes([0x80 + cc]) + struct.pack('<h', len(blob)) + blob)
             else:
                 code.append(b'\x0f' + bytes([0x80 + cc]) + struct.pack('<i', len(blob)) + blob)
             i += skip + 1
@@ -244,7 +264,8 @@ def body():
                 inner = b''.join(b'\x83' + modrm(3, rnd.choice([0, 5, 6]), rnd.choice([0, 2, 3, 6, 7])) +
                                  bytes([rnd.getrandbits(8)]) for _ in range(rnd.randrange(1, 3)))
                 loop = inner + bytes([[0xe2, 0xe1, 0xe0][c]])
-                code.append(b'\xb9' + struct.pack('<I', rnd.randrange(1, 5)) + loop + bytes([(-(len(loop) + 1)) & 0xff]))
+                code.append(b'\xb9' + struct.pack('<H' if W16 else '<I', rnd.randrange(1, 5)) + loop +
+                            bytes([(-(len(loop) + 1)) & 0xff]))
             else:
                 b, dd = one(depth)
                 if dd:
@@ -285,10 +306,12 @@ if 'paging' in ENV:
     emit(b'\xb8' + struct.pack('<I', 0x300000) + b'\x0f\x22\xd8')   # mov eax, 0x300000; mov cr3, eax
     emit(b'\x0f\x20\xc0\x0d\x00\x00\x00\x80\x0f\x22\xc0')     # mov eax, cr0; or eax, 0x80000000; mov cr0, eax
     emit(b'\xeb\x00')                                # jmp $+2
-if 'seg' in ENV or 'stack16' in ENV:
-    # a GDT: 0x08 code, 0x10 data (flat), 0x18 data at 0x1000, 0x20 stack at 0x2000, 0x28 a 16-bit stack
+if 'seg' in ENV or 'stack16' in ENV or W16:
+    # a GDT: 0x08 code, 0x10 data (flat), 0x18 data at 0x1000, 0x20 stack at 0x2000, 0x28 a 16-bit stack,
+    # 0x30 16-bit code at the program, 0x38 a 16-bit segment at the buffer
     table = (bytes(8) + desc(0, 0xfffff, 0x9a, 0xc0) + desc(0, 0xfffff, 0x92, 0xc0) +
-             desc(0x1000, 0xfffff, 0x92, 0xc0) + desc(0x2000, 0xfffff, 0x92, 0xc0) + desc(0x70000, 0xffff, 0x92, 0x00))
+             desc(0x1000, 0xfffff, 0x92, 0xc0) + desc(0x2000, 0xfffff, 0x92, 0xc0) + desc(0x70000, 0xffff, 0x92, 0x00) +
+             desc(BASE, 0xffff, 0x9a, 0x00) + desc(BUF, 0xffff, 0x92, 0x00))
     for i in range(0, len(table), 4):
         mov_mem_imm(GDT + 0x10 + i, struct.unpack_from('<I', table, i)[0])
     mov_mem_imm(GDT, (len(table) - 1) | ((GDT + 0x10) & 0xffff) << 16)
@@ -297,57 +320,71 @@ if 'seg' in ENV or 'stack16' in ENV:
     at = len(prog)
     emit(b'\xea' + struct.pack('<IH', BASE + at + 7, 0x08))   # jmp 0x08:next
 # segments, stack, the buffer, the registers
-DS = 0x18 if 'seg' in ENV else 0x10 if ('stack16' in ENV) else 0x18
-SS = 0x28 if 'stack16' in ENV else 0x20 if 'seg' in ENV else DS
-SS_BASE = 0x70000 if 'stack16' in ENV else 0x2000 if 'seg' in ENV else 0
+DS = 0x18 if 'seg' in ENV else 0x10 if ('stack16' in ENV or W16) else 0x18
+SS = 0x38 if W16 else 0x28 if 'stack16' in ENV else 0x20 if 'seg' in ENV else DS
+SS_BASE = BUF if W16 else 0x70000 if 'stack16' in ENV else 0x2000 if 'seg' in ENV else 0
 DS_BASE = 0x1000 if 'seg' in ENV else 0
 emit(b'\xb8' + struct.pack('<I', DS))             # mov eax, DS
 for sreg in (0, 3):
     emit(b'\x8e' + modrm(3, sreg, 0))              # mov es/ds, ax
+if W16:
+    emit(b'\xb8' + struct.pack('<I', 0x38) + b'\x8e\xc0')   # mov eax, 0x38; mov es, ax
 emit(b'\xb8' + struct.pack('<I', SS) + b'\x8e\xd0')   # mov eax, SS; mov ss, ax
 emit(b'\xb8' + struct.pack('<I', 0 if 'seg' in ENV else DS))
 for sreg in (4, 5):
     emit(b'\x8e' + modrm(3, sreg, 0))              # mov fs/gs, ax (null with seg)
-emit(b'\xbc' + struct.pack('<I', 0xfff0 if 'stack16' in ENV else 0x80000 - SS_BASE))   # mov esp, ...
+emit(b'\xbc' + struct.pack('<I', 0xfff0 if ('stack16' in ENV or W16) else 0x80000 - SS_BASE))   # mov esp, ...
 # EBP: the buffer through SS (EBP's default), or through DS ES with a 16-bit stack
 EBP_SEG = b'\x3e' if 'stack16' in ENV else b''
-emit(b'\xbd' + struct.pack('<I', BUF - (DS_BASE if 'stack16' in ENV else SS_BASE)))   # mov ebp, ...
+emit(b'\xbd' + struct.pack('<I', 0 if W16 else BUF - (DS_BASE if 'stack16' in ENV else SS_BASE)))   # mov ebp, ...
 for r in REGS:
     emit(bytes([0xb8 + r]) + struct.pack('<I', rnd.getrandbits(32)))
 emit(b'\xc7\x05' + struct.pack('<II', COUNTER, iterations))   # mov dword [COUNTER], n
-slot_at = len(prog) + len(EBP_SEG) + 6
-emit(EBP_SEG + b'\xc7\x85' + struct.pack('<II', 0x2000, 0))   # mov dword [ebp + 0x2000], sub (patched)
+if W16:
+    slot_at = len(prog) + 7
+    emit(b'\x66\xc7\x05' + struct.pack('<IH', BUF + 0x2000, 0))   # mov word [BUF + 0x2000], sub (patched)
+    emit(b'\xea' + struct.pack('<IH', len(prog) + 7, 0x30))     # jmp 0x30:top (16-bit code from here)
+else:
+    slot_at = len(prog) + len(EBP_SEG) + 6
+    emit(EBP_SEG + b'\xc7\x85' + struct.pack('<II', 0x2000, 0))   # mov dword [ebp + 0x2000], sub (patched)
 top = len(prog)
 calls, abs_calls, slot_inits = [], [], []
 SLOT = BUF + 0x2000      # the subroutine's address, for CALL [m] (beyond what the random stores reach)
 for item in body():
     if isinstance(item, tuple):
         kind = item[0]
-        if kind == 'call':
-            calls.append((len(prog), 'sub'))
-            emit(b'\xe8\x00\x00\x00\x00')
-        elif kind == 'callf':
-            calls.append((len(prog), 'fsub'))
-            emit(b'\xe8\x00\x00\x00\x00')
+        if kind == 'call' or kind == 'callf':
+            calls.append((len(prog), 'sub' if kind == 'call' else 'fsub'))
+            emit(b'\xe8\x00\x00' if W16 else b'\xe8\x00\x00\x00\x00')
         elif kind == 'calli_r':
             abs_calls.append(len(prog) + 1)
-            emit(b'\xba\x00\x00\x00\x00\xff\xd2')            # mov edx, sub; call edx
+            emit(b'\xba\x00\x00\xff\xd2' if W16 else b'\xba\x00\x00\x00\x00\xff\xd2')   # mov edx, sub; call edx
         elif kind == 'calli_m':
-            emit(EBP_SEG + b'\xff\x95' + struct.pack('<I', 0x2000))   # call [ebp + 0x2000]
+            if W16:
+                emit(b'\xff\x96' + struct.pack('<H', 0x2000))   # call [bp + 0x2000]
+            else:
+                emit(EBP_SEG + b'\xff\x95' + struct.pack('<I', 0x2000))   # call [ebp + 0x2000]
         else:
             at = len(prog)
-            emit(b'\xba' + struct.pack('<I', BASE + at + 7) + b'\xff\xe2')   # mov edx, next; jmp edx
+            if W16:
+                emit(b'\xba' + struct.pack('<H', at + 5) + b'\xff\xe2')   # mov dx, next; jmp dx
+            else:
+                emit(b'\xba' + struct.pack('<I', BASE + at + 7) + b'\xff\xe2')   # mov edx, next; jmp edx
     else:
         emit(item)
-emit(b'\xff\x0d' + struct.pack('<I', COUNTER))     # dec dword [COUNTER]
-emit(b'\x0f\x85' + struct.pack('<i', top - (len(prog) + 6)))   # jnz top
+A32 = b'\x66\x67' if W16 else b''   # (16-bit code: 32-bit operands and addresses for these)
+emit(A32 + b'\xff\x0d' + struct.pack('<I', COUNTER))     # dec dword [COUNTER]
+if W16:
+    emit(b'\x0f\x85' + struct.pack('<h', top - (len(prog) + 4)))   # jnz top
+else:
+    emit(b'\x0f\x85' + struct.pack('<i', top - (len(prog) + 6)))   # jnz top
 # the registers and flags into RESULT (through a flat DS)
 if 'seg' in ENV or 'stack16' in ENV:
     emit(b'\x50\xb8\x10\x00\x00\x00\x8e\xd8\x58')   # push eax; mov eax, 0x10; mov ds, ax; pop eax
 for i, r in enumerate(REGS + [4, 5]):
-    emit(b'\x89' + modrm(0, r, 5) + struct.pack('<I', RESULT + 4 * i))
-emit(b'\x9c')                                      # pushfd
-emit(b'\x8f\x05' + struct.pack('<I', RESULT + 32))   # pop dword [RESULT+32]
+    emit(A32 + b'\x89' + modrm(0, r, 5) + struct.pack('<I', RESULT + 4 * i))
+emit((b'\x66' if W16 else b'') + b'\x9c')                # pushfd
+emit(A32 + b'\x8f\x05' + struct.pack('<I', RESULT + 32))   # pop dword [RESULT+32]
 emit(b'\xfa\xf4\xeb\xfd')                          # cli; hlt; jmp hlt
 # the subroutine: a few instructions, no stack change
 sub = len(prog)
@@ -359,14 +396,27 @@ emit(b'\xc3')
 fsub = len(prog)
 emit(b'\x55\x89\xe5\x83\xec\x08')                     # push ebp; mov ebp, esp; sub esp, 8
 for _ in range(rnd.randrange(2, 6)):
+    if W16:   # ([bp-d]: 16-bit addressing)
+        emit(rnd.choice([b'\x89\x46\xfe', b'\x89\x7e\xfc', b'\x03\x7e\xfe', b'\x2b\x4e\xfc', b'\x31\xcb',
+                         b'\x05' + imm(2), b'\x69\xd1' + imm(2), b'\xd3\xe6', b'\x8b\x5e\xfe', b'\x66\x89\x46\xf8']))
+        continue
     emit(rnd.choice([b'\x89\x45\xfc', b'\x89\x7d\xf8', b'\x03\x7d\xfc', b'\x2b\x4d\xf8', b'\x31\xcb',
                      b'\x05' + imm(4), b'\x69\xd1' + imm(4), b'\xd3\xe6', b'\x8b\x5d\xfc', b'\x66\x89\x45\xfa']))
 emit(rnd.choice([b'\xc9', b'\x66\xc9']) if False else b'\xc9')   # leave
 emit(b'\xc3')
 for at, which in calls:
-    struct.pack_into('<i', prog, at + 1, (sub if which == 'sub' else fsub) - (at + 5))
+    if W16:
+        struct.pack_into('<h', prog, at + 1, (sub if which == 'sub' else fsub) - (at + 3))
+    else:
+        struct.pack_into('<i', prog, at + 1, (sub if which == 'sub' else fsub) - (at + 5))
 for at in abs_calls:
-    struct.pack_into('<I', prog, at, BASE + sub)
-struct.pack_into('<I', prog, slot_at, BASE + sub)
+    if W16:
+        struct.pack_into('<H', prog, at, sub)
+    else:
+        struct.pack_into('<I', prog, at, BASE + sub)
+if W16:
+    struct.pack_into('<H', prog, slot_at, sub)
+else:
+    struct.pack_into('<I', prog, slot_at, BASE + sub)
 open(out, 'wb').write(prog)
 print(f"{out}: {len(prog)} bytes, seed {seed}, {iterations} iterations of {body_len}, {'+'.join(sorted(ENV)) or 'flat'}")
