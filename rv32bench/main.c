@@ -178,10 +178,10 @@ int main(void) {
   }
 #ifdef FAST_JIT
   {
-    struct jit_stats { unsigned long blocks, uops, bytes, calls, ran, flushes; };
+    struct jit_stats { unsigned long blocks, uops, bytes, calls, ran, flushes, pd_flushes; };
     const struct jit_stats *j = (const struct jit_stats *)jit_stats();
-    printf("jit: %lu blocks compiled (%lu uops, %lu KB), %lu flushes; %lu calls ran %lu uops (%.0f%% of the instructions)\n",
-           j->blocks, j->uops, j->bytes >> 10, j->flushes, j->calls, j->ran, 100.0 * j->ran / (double)n);
+    printf("jit: %lu blocks compiled (%lu uops, %lu KB), %lu flushes, blocks' %lu; %lu calls ran %lu uops (%.0f%% of the instructions)\n",
+           j->blocks, j->uops, j->bytes >> 10, j->flushes, j->pd_flushes, j->calls, j->ran, 100.0 * j->ran / (double)n);
   }
 #endif
 #if defined(FAST_JIT) && defined(JIT_EXIT_STATS)

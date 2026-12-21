@@ -15,13 +15,21 @@
  */
 
 #ifndef FAST_PD_SIZE
-#define FAST_PD_SIZE (2 << 20)   /* memory for blocks; when full, all go */
+#define FAST_PD_SIZE (2 << 20)   /* memory for blocks (or fast_pd_set_size()'s) */
+#endif
+#ifdef FAST_JIT
+#ifndef PD_TENURED
+#define PD_TENURED (FAST_PD_SIZE / 2)   /* of it, for blocks the recompiler took (pd_tenure); the rest new ones */
+#endif
+#else
+#undef PD_TENURED
+#define PD_TENURED 0
 #endif
 #define PD_HASH 8192
 #define PD_MAX 48                /* uops in a block, the end included */
 #define PD_MAXB 256              /* code bytes in a block at most (pd_wrote looks this far back) */
 #ifndef PD_SEEN
-#define PD_SEEN 16384            /* places counted by pd_again (a power of 2) */
+#define PD_SEEN 32768            /* places counted by pd_again (a power of 2) */
 #endif
 
 /* A uop. Memory operand: (*b + (*x << scl) + d) & (0xffffffff >> ams) in segment sg, b and x pointing at
@@ -70,13 +78,26 @@ static struct pd_block pd_nolink_block;
 #else
 #define PD_NOLINK NULL
 #endif
-static u8 *pd_arena, *pd_free;
+/* New blocks go in the nursery (pd_arena to pd_nend); when it's full, they all go. A block that ran often enough
+ * for the recompiler moves to the tenured ones (pd_tenure), in PD_TSEGS parts taken in turn: when the one being
+ * filled is full, the next one's blocks (the oldest) go. (Windows 95 filled 2 MB of blocks some five times in
+ * 10 s loading Golf: its hot loops were decoded and recompiled again each time.) */
+#ifndef PD_TSEGS
+#define PD_TSEGS 4
+#endif
+static u8 *pd_arena, *pd_free, *pd_nend;
+static u8 *pd_tarena, *pd_tfree, *pd_tend;
+static u8 *pd_tseg_end[PD_TSEGS];  /* where each part's blocks end (the one filled: pd_tfree) */
+static int pd_tseg;                /* the part being filled */
+#define PD_TSEG_BYTES (((size_t) (pd_tend - pd_tarena) / PD_TSEGS) & ~(size_t) 15)
+#define PD_TSEG(i) (pd_tarena + (size_t) (i) * PD_TSEG_BYTES)
 static struct pd_block **pd_hash;
 static unsigned pd_gen;            /* +1 when all blocks go (link slots in them must not be written then) */
 static u32 pd_ep;                  /* advanced when anything but a uop may have written code */
 static u32 *pd_codeln;             /* per RAM page: a bit per 128-byte line with blocks' code */
 static const u8 *pd_phys;          /* the RAM the blocks are in (pd_init) */
-static u8 pd_seen[PD_SEEN];        /* places run once since the blocks were emptied (pd_again) */
+static u8 pd_seen[PD_SEEN];        /* places run once (pd_again): since all blocks went, or the half of them set */
+static unsigned pd_seen_n;         /* places set */
 static struct pd_block **pd_lnblk; /* per 128-byte line of RAM: blocks starting there */
 static uword pd_ram;
 static const void *const *pd_h;    /* handler addresses (fast_exec's pd_tab) */
@@ -137,8 +158,19 @@ static void pd_flush(void)
 	memset(pd_codeln, 0, (pd_ram >> 12) * sizeof(*pd_codeln));
 	memset(pd_lnblk, 0, (pd_ram >> 7) * sizeof(*pd_lnblk));
 	memset(pd_seen, 0, sizeof(pd_seen));
+	pd_seen_n = 0;
 	pd_free = pd_arena;
+	for (int i = 0; i < PD_TSEGS; i++) pd_tseg_end[i] = PD_TSEG(i);
+	pd_tseg = 0;
+	pd_tfree = pd_tarena;
 	pd_gen++;
+}
+
+/* the memory for blocks, if not FAST_PD_SIZE: before the first CPU runs (a host's, from what it has left) */
+static size_t pd_size = FAST_PD_SIZE;
+void fast_pd_set_size(size_t bytes)
+{
+	if (!pd_arena && bytes >= FAST_PD_SIZE) pd_size = bytes & ~(size_t) 4095;
 }
 
 void *bigmalloc(size_t size);   /* pc.h */
@@ -163,12 +195,16 @@ static bool pd_init(CPUI386 *cpu)
 		pd_hash = pd_alloc(sizeof(*pd_hash) * PD_HASH);
 		pd_codeln = pd_alloc((cap >> 12) * sizeof(*pd_codeln));
 		pd_lnblk = pd_alloc((cap >> 7) * sizeof(*pd_lnblk));
-		pd_arena = pd_alloc(FAST_PD_SIZE);
+		pd_arena = pd_alloc(pd_size);
 		if (!pd_hash || !pd_codeln || !pd_lnblk || !pd_arena) {
 			failed = true;
 			pd_arena = NULL;
 			return false;
 		}
+		/* (the tenured part as PD_TENURED is of FAST_PD_SIZE) */
+		const size_t ten = PD_TENURED ? (size_t) ((uint64_t) pd_size * PD_TENURED / FAST_PD_SIZE) & ~(size_t) 15 : 0;
+		pd_nend = pd_tarena = pd_arena + pd_size - ten;
+		pd_tend = pd_arena + pd_size;
 	} else if (cpu == owner && cpu->phys_mem == mem) {
 		return true;
 	}
@@ -784,11 +820,112 @@ static void pd_lines(CPUI386 *cpu, const struct pd_block *bk)
 }
 
 #define PD_MOST (sizeof(struct pd_block) + PD_MAX * sizeof(struct pd_uop) + PD_MAX * 15 + 16)
+#define PD_SIZE(bk) (sizeof(struct pd_block) + (bk)->cap)
+#ifdef FAST_JIT
+_Static_assert(PD_TENURED / PD_TSEGS >= PD_MOST + 16 && FAST_PD_SIZE - PD_TENURED >= PD_MOST,
+	       "room for a block in a tenured part and in the nursery");
+#endif
+#define PD_NURSED(bk) ((const u8 *) (bk) >= pd_arena && (const u8 *) (bk) < pd_nend)
+
+/* bk into the hash and its line's blocks, its lines marked (pd_lines: but the pages had them already) */
+static void pd_insert(struct pd_block *bk)
+{
+	const unsigned hh = pd_hash_of(bk->host);
+	bk->hnext = pd_hash[hh];
+	pd_hash[hh] = bk;
+	const uword s = bk->host - pd_phys;
+	if (s >> 7 < pd_ram >> 7) {
+		bk->lnext = pd_lnblk[s >> 7];
+		pd_lnblk[s >> 7] = bk;
+	}
+	if (bk->nbytes)
+		for (uword a = s > 3 ? s - 3 : 0, e = s + bk->nbytes; a < e; a = (a | 127) + 1)
+			if (a < pd_ram) pd_codeln[a >> 12] |= 1u << ((a >> 7) & 31);
+}
+
+/* the blocks in [lo, hi) go: the tables again from the others (the tenured ones, the nursery's too if nursery),
+ * oldest first (a place's newest block first in its hash chain), their link slots to [lo, hi) emptied */
+static void pd_link_drop(struct pd_block *bk, const u8 *lo, const u8 *hi)
+{
+	for (int k = 0; k < bk->n; k++)
+		if ((const u8 *) bk->u[k].link >= lo && (const u8 *) bk->u[k].link < hi) bk->u[k].link = PD_NOLINK;
+}
+static void pd_rebuild(const u8 *lo, const u8 *hi, bool nursery)
+{
+	memset(pd_hash, 0, sizeof(*pd_hash) * PD_HASH);
+	memset(pd_codeln, 0, (pd_ram >> 12) * sizeof(*pd_codeln));
+	memset(pd_lnblk, 0, (pd_ram >> 7) * sizeof(*pd_lnblk));
+	for (int s = 1; s <= PD_TSEGS; s++) {
+		const int i = (pd_tseg + s) % PD_TSEGS;
+		for (u8 *p = PD_TSEG(i); p < pd_tseg_end[i];) {
+			struct pd_block *bk = (struct pd_block *) p;
+			p += PD_SIZE(bk);
+			pd_link_drop(bk, lo, hi);
+			pd_insert(bk);
+		}
+	}
+	if (nursery)
+		for (u8 *p = pd_arena; p < pd_free;) {
+			struct pd_block *bk = (struct pd_block *) p;
+			p += PD_SIZE(bk);
+			if (!bk->host) continue;   /* (one tenured) */
+			pd_link_drop(bk, lo, hi);
+			pd_insert(bk);
+		}
+	pd_gen++;
+}
+
+/* the nursery's blocks go */
+static void pd_flush_nursery(void)
+{
+	if (pd_seen_n > PD_SEEN / 2) {   /* (else code seen before gets its block again at once: its second time) */
+		memset(pd_seen, 0, sizeof(pd_seen));
+		pd_seen_n = 0;
+	}
+	pd_rebuild(pd_arena, pd_nend, false);
+	pd_free = pd_arena;
+}
+
+#ifdef FAST_JIT
+/* a block in the nursery that ran JIT_HOT times: a copy in the tenured ones, in its place in the tables; the
+ * nursery's matches no place (the links to it lead to pd_get). The part being filled full: the next one's
+ * blocks go (their code with them: nothing leads to it then) */
+static struct pd_block *pd_tenure(struct pd_block *bk)
+{
+	const size_t size = PD_SIZE(bk);
+	if (pd_tfree + size > PD_TSEG(pd_tseg) + PD_TSEG_BYTES) {
+		pd_tseg = (pd_tseg + 1) % PD_TSEGS;
+		u8 *const a = PD_TSEG(pd_tseg), *const used = pd_tseg_end[pd_tseg];
+		pd_tseg_end[pd_tseg] = pd_tfree = a;
+		if (used > a) pd_rebuild(a, a + PD_TSEG_BYTES, true);
+	}
+	struct pd_block *t = (struct pd_block *) pd_tfree;
+	pd_tfree += size;
+	pd_tseg_end[pd_tseg] = pd_tfree;
+	memcpy(t, bk, size);
+	for (struct pd_block **pp = &pd_hash[pd_hash_of(bk->host)]; *pp; pp = &(*pp)->hnext)
+		if (*pp == bk) {
+			*pp = t;
+			break;
+		}
+	const uword ln = (uword) (bk->host - pd_phys) >> 7;
+	if (ln < pd_ram >> 7)
+		for (struct pd_block **pp = &pd_lnblk[ln]; *pp; pp = &(*pp)->lnext)
+			if (*pp == bk) {
+				*pp = t;
+				break;
+			}
+	bk->host = NULL;
+	bk->ep = pd_ep - 1;
+	bk->jit[0] = bk->jit[1] = NULL;
+	return t;
+}
+#endif
 
 /* a new block for the code at host */
 static struct pd_block *pd_build(CPUI386 *cpu, const u8 *host, const u8 *lim, bool code16)
 {
-	if (pd_free + PD_MOST > pd_arena + FAST_PD_SIZE) pd_flush();
+	if (pd_free + PD_MOST > pd_nend) pd_flush_nursery();
 	struct pd_block *bk = (struct pd_block *) pd_free;
 	const size_t size = pd_decode(cpu, bk, host, lim, code16);
 	bk->cap = size - sizeof(struct pd_block);
@@ -821,15 +958,17 @@ static bool pd_redo(CPUI386 *cpu, struct pd_block *bk, const u8 *lim)
 	return true;
 }
 
-/* has code at host run before (since the blocks were last emptied)? The first time it runs as it is, not
- * decoded into a block: code that runs once (as much of Windows 95's) would fill the blocks' memory, and
- * decoding it costs more than running it. (A count per hashed place: two places sharing one have blocks
- * sooner, never later.) */
+/* has code at host run before (since all blocks went, or pd_seen was half full when the nursery's went)? The
+ * first time it runs as it is, not decoded into a block: code that runs once (as much of Windows 95's) would
+ * fill the blocks' memory, and decoding it costs more than running it. (A count per hashed place: two places
+ * sharing one have blocks sooner, never later. Kept when the nursery goes: code seen before gets its block
+ * at once.) */
 static inline bool pd_again(const u8 *host)
 {
 	u8 *const n = &pd_seen[((uintptr_t) host ^ ((uintptr_t) host >> 14)) & (PD_SEEN - 1)];
 	if (*n) return true;
 	*n = 1;
+	pd_seen_n++;
 	return false;
 }
 

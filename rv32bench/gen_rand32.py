@@ -81,7 +81,7 @@ def one(depth):
     sz = rnd.choice([1, 2, 4, 4, 4])
     p = size_prefix(sz)
     w = 0 if sz == 1 else 1
-    k = rnd.randrange(37)
+    k = rnd.randrange(38)
     if k == 0:   # mov r, imm
         r = reg_for(sz)
         return p + bytes([(0xb0 if sz == 1 else 0xb8) + r]) + imm(sz), 0
@@ -266,6 +266,44 @@ def one(depth):
         base = BUF - (0x1000 if 'seg' in ENV else 0)   # (DS ES based at 0x1000 with seg)
         over = rnd.choice([b'', b'\x26', b'\x3e']) if op < 0xaa or op >= 0xac else b''
         return b'\xbe' + struct.pack('<I', base + so) + b'\xbf' + struct.pack('<I', base + do) + over + p + bytes([op]), 0
+    if k == 37:  # segment registers (each loaded with its own selector), PUSHF, CLI
+        sreg = rnd.choice([0, 3, 4, 5])   # ES DS FS GS
+        f = rnd.randrange(8)
+        if f == 0:   # push sreg; pop sreg
+            push = {0: b'\x06', 3: b'\x1e', 4: b'\x0f\xa0', 5: b'\x0f\xa8'}[sreg]
+            pop = {0: b'\x07', 3: b'\x1f', 4: b'\x0f\xa1', 5: b'\x0f\xa9'}[sreg]
+            return push + pop, 0
+        if f == 1:   # mov r, sreg; mov sreg, r
+            r = reg_for(4)
+            return rnd.choice([b'', b'\x66']) + b'\x8c' + modrm(3, sreg, r) + b'\x8e' + modrm(3, sreg, r), 0
+        if f == 2:   # mov [m], sreg; mov sreg, [m]
+            pre, m = mem_operand(sreg)
+            return pre + b'\x8c' + m + pre + b'\x8e' + m, 0
+        if f == 3:   # pushf; pop r
+            return b'\x9c' + bytes([0x58 + reg_for(4)]), 0
+        if f == 4:
+            return b'\xfa', 0
+        if f == 5:   # PUSHA; POPA
+            q = rnd.choice([b'', b'\x66'])
+            return q + b'\x60' + q + b'\x61', 0
+        if f == 6:   # ENTER n, 0; LEAVE
+            q = rnd.choice([b'', b'\x66'])
+            return q + b'\xc8' + struct.pack('<H', rnd.randrange(0, 0x40)) + b'\x00' + q + b'\xc9', 0
+        # DIV IDIV by 2..127 (in ECX EBX EDI, or memory), the dividend fitting: EDX 0 or the sign of EAX
+        sgn = rnd.random() < 0.5
+        r = rnd.choice([1, 3] if sz == 1 else [1, 3, 7])   # (not ESI: memory operands mask it)
+        pq = size_prefix(4 if sz == 1 else sz)
+        prep = pq + b'\x83' + modrm(3, 4, r) + b'\x7f' + pq + b'\x83' + modrm(3, 1, r) + b'\x02'   # and r, 7f; or r, 2
+        if sz == 1:
+            prep += (size_prefix(2) + b'\x98') if sgn else b'\xb4\x00'   # CBW, or AH := 0
+        else:
+            prep += (p + b'\x99') if sgn else (p + b'\x31\xd2')         # CWD/CDQ, or DX := 0
+        o = 7 if sgn else 6
+        if rnd.random() < 0.5:
+            return prep + p + bytes([0xf6 + w]) + modrm(3, o, r), 0
+        pre, m = mem_operand(r)
+        mdiv = bytes([(m[0] & 0xc7) | (o << 3)]) + m[1:]
+        return prep + pre + p + bytes([0x88 + w]) + m + pre + p + bytes([0xf6 + w]) + mdiv, 0
     return b'\x90', 0
 
 def body():

@@ -21,6 +21,7 @@ int vga_step(VGAState *vga);
 extern int vga_planar_fast;
 void vga_refresh(VGAState *s,
                  SimpleFBDrawFunc *redraw_func, void *opaque, int full_update);
+void vga_picture(VGAState *s, int *x, int *y, int *w, int *h);
 
 void vga_ioport_write(VGAState *s, uint32_t addr, uint32_t val);
 uint32_t vga_ioport_read(VGAState *s, uint32_t addr);

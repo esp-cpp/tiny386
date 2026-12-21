@@ -373,6 +373,10 @@ pd_start:
 			bh = bk->host;
 		}
 		steps = _r.steps;
+		if (unlikely(jit_seg_loaded)) {   /* (the code loaded a segment register) */
+			jit_seg_loaded = false;
+			nullsegs = fast_nullsegs(cpu);
+		}
 		if (_k < 0) {
 			pc = _r.pc;
 			lk = _r.lk;

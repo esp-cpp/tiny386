@@ -1,7 +1,8 @@
 /*
  * A recompiler for pre-decoded blocks (fast_pd.h) on RV32 hosts (FAST_JIT, with FAST_PD).
  *
- * A block that has run JIT_HOT times gets its uops compiled into RISC-V code, as far as the uops it knows go.
+ * A block that has run JIT_HOT times gets its uops compiled into RISC-V code, as far as the uops it knows go
+ * (moved to the tenured blocks first: fast_pd.h's pd_tenure).
  * fast_exec calls the code at a block's start (pd_start, jit_enter). The code runs the block's uops, and at
  * its jumps (a Jcc taken, JMP, CALL, RET, the block's end) it goes on into the next block's code itself when
  * fast_exec would run that block next and it has code: the block the jump's link slot has, in the code
@@ -35,13 +36,15 @@ void jit_code_sync(void *code, size_t bytes);
 #define JIT_HOT 8                  /* runs of a block before it is compiled */
 #endif
 #ifndef JIT_CODE_SIZE
-#define JIT_CODE_SIZE (512 << 10)  /* memory for code asked for (jit_code_alloc: jit_code_bytes); when full, all goes */
+#define JIT_CODE_SIZE (512 << 10)  /* memory for code asked for (jit_code_alloc: jit_code_bytes): a ring (jit_room) */
 #endif
 #define JIT_CODE_MOST (1 << 20)    /* at most: all code jumps to the shared parts at its start with jal (1 MB away) */
 #if JIT_CODE_SIZE > JIT_CODE_MOST
 #error "JIT_CODE_SIZE: jal reaches 1 MB"
 #endif
+#ifndef JIT_BLOCK_MOST
 #define JIT_BLOCK_MOST (16 << 10)  /* code for one block at most */
+#endif
 
 /* fast_exec's state for the code, and what the code leaves */
 struct jit_run {
@@ -62,9 +65,10 @@ static u32 *jit_code, *jit_free, *jit_exit;   /* the code, its free part, the sh
 static size_t jit_code_bytes;                 /* the code's memory (jit_code_alloc's) */
 static u32 *jit_slow[2][2];   /* the shared jumps (jit_slow_stub), by code16 and a 16-bit stack */
 static u32 *jit_first;        /* the first block's code (after the shared parts) */
+static u32 *jit_clear;        /* the code from jit_free to here is free (jit_room) */
 static u32 *jit_entry;        /* the shared entry (jit_enter's call: the frame, the registers, the block's code) */
 static u32 *jit_access[2][4]; /* the shared TLB lookups (jit_access_stub), by store and size 1 2 4 8 */
-/* jit_gen (fast_pd.h): +1 when all code goes (pd_flush too); a block's code is valid while its jit_gen is it */
+/* jit_gen (fast_pd.h): +1 when all blocks go (pd_flush); a block's code is valid while its jit_gen is it */
 static bool jit_failed;
 
 /* counts, for measuring (jit_stats()) */
@@ -204,6 +208,7 @@ static void jfix_bind(struct jit_buf *jb, struct jit_fixes *f)
 #define JF_A3 0                        /* (the shared jump: its target, its slot; the guest's ra a6 a7) */
 #define JF_A1 4
 #define JF_KEEP 8
+#define JF_TMP 20                      /* (a value kept over a helper) */
 static const u8 jit_sreg[12] = { R_S0, R_S1, R_S2, R_S3, R_S4, R_S5, R_S6, R_S7, R_S8, R_S9, R_S10, R_S11 };
 
 /* the guest's registers: EAX ECX EDX EBX ESP EBP ESI EDI */
@@ -395,8 +400,8 @@ static struct pd_block *jit_h_find(const u8 *host, struct pd_block **lk, int cod
 /* The shared jump (one per code16 and stack size): to host a3 by the link slot at a1, s6 the steps left after
  * it, the flags in cc. On into the next block's code when fast_exec would run that block next (pd_go, pd_run,
  * jit_enter): the slot's block, or the hash's (jit_h_find), in the window, checked this epoch (ep: s7), no
- * null segment it reads through, with code; else back to fast_exec with the jump. (A block's code is current
- * while its ep is: a flush of all code advances pd_ep too.) */
+ * null segment it reads through, with code; else back to fast_exec with the jump. (Code taken from its block
+ * leaves its jit[] NULL: jit_room.) */
 static u32 *jit_slow_stub(struct jit_buf *jb, int code16, int sp16)
 {
 	u32 *const stub = jb->p;
@@ -736,8 +741,9 @@ static void jit_ptr(struct jit_ctx *c, int d, int sg, int off, int size, bool wr
 		LW(R_T4, R_S0, OFF(seg[sg].base));
 		ADD(R_T5, R_T4, off);                /* t5: linear */
 	}
-	if (wr && size > 4) {
-		/* (a store of 8 bytes within a line of 128: the stub checks the first byte's) */
+	if ((wr && size > 4) || size > 8) {
+		/* (a store of 8 bytes, or 32 (PUSHAD), within a line of 128: the stub checks the first byte's; and so
+		 * within the page) */
 		ANDI(R_T6, R_T5, 127);
 		SLTIU(R_T6, R_T6, 128 - size + 1);
 		jit_exit_if(c, BEQ, R_T6, R_ZERO);
@@ -819,6 +825,10 @@ static void jit_stack(struct jit_ctx *c, int d, int disp, int size, bool wr, int
 		ADDI(newsp, G(4), disp);
 		SLLI(newsp, newsp, 16);
 		SRLI(newsp, newsp, 16);
+		if (size > 4) {   /* (slots wrapping around at 64K: tiny386's, as PD_STACK) */
+			jit_li(jb, R_T6, 0x10000 - size);
+			jit_exit_if(c, BLTU, R_T6, newsp);
+		}
 	} else {
 		ADDI(newsp, G(4), disp);
 	}
@@ -884,6 +894,73 @@ static void jit_set_flag(struct jit_ctx *c, int v, int bit)
 
 /* helpers */
 static int jit_h_cond(CPUI386 *cpu, int c) { return fast_cond(cpu, c); }
+
+/* DIV, IDIV of EDX:EAX (the guest's, as the code has them) by v (op: 1 2 4 the size, 8 signed): EAX and EDX
+ * then in gprx (all 32 bits); false for #DE (tiny386's then, from the uop). As i386.c's, its 8086-era quirks too */
+static bool jit_h_div(CPUI386 *cpu, u32 v, u32 eax, u32 edx, int op)
+{
+	const int sz = op & 7;
+	if (op & 8) {
+		const int64_t a = sz == 1 ? (int16_t) eax : sz == 2 ? (int32_t) ((eax & 0xffff) | edx << 16) :
+			(int64_t) ((uint64_t) edx << 32 | eax);
+		const int64_t b = sz == 1 ? (int8_t) v : sz == 2 ? (int16_t) v : (int32_t) v;
+		if (!b || (b == -1 && a == INT64_MIN)) return false;
+		const int64_t q = a / b, r = a % b, lim = sz == 1 ? 127 : sz == 2 ? 32767 : 2147483647;
+		if (q > lim || q < -lim - 1) return false;
+		if (sz == 1) {
+			eax = (eax & 0xffff0000u) | (u8) q | (u32) (u8) r << 8;
+		} else if (sz == 2) {
+			eax = (eax & 0xffff0000u) | (u16) q;
+			edx = (edx & 0xffff0000u) | (u16) r;
+		} else {
+			eax = (u32) q;
+			edx = (u32) r;
+		}
+	} else {
+		const uint64_t a = sz == 1 ? (eax & 0xffff) : sz == 2 ? ((eax & 0xffff) | edx << 16) : ((uint64_t) edx << 32 | eax);
+		const uint64_t b = sz == 1 ? (v & 0xff) : sz == 2 ? (v & 0xffff) : v;
+		if (!b || a / b > (sz == 1 ? 0xffu : sz == 2 ? 0xffffu : 0xffffffffu)) return false;
+		const uint64_t q = a / b, r = a % b;
+		if (sz == 1) {
+			if (a == 5 && b == 2) { cpu->cc.mask &= ~ZF; cpu->flags |= ZF; }   /* (the Cyrix 5/2 test) */
+			eax = (eax & 0xffff0000u) | (u8) q | (u32) (u8) r << 8;
+		} else if (sz == 2) {
+			if (a == 0x5555 && b == 2) { cpu->cc.mask &= ~ZF; cpu->flags &= ~ZF; }   /* (the NexGen test) */
+			eax = (eax & 0xffff0000u) | (u16) q;
+			edx = (edx & 0xffff0000u) | (u16) r;
+		} else {
+			eax = (u32) q;
+			edx = (u32) r;
+		}
+	}
+	cpu->gprx[0].r32 = eax;
+	cpu->gprx[2].r32 = edx;
+	return true;
+}
+
+/* PUSHF's flags (the lazy ones into them), 0 if virtual-8086 mode traps it (tiny386's then) */
+static u32 jit_h_flags(CPUI386 *cpu)
+{
+	if (!((cpu->cr0 & 1) && (cpu->flags & VM)) || ((cpu->flags >> 12) & 3) == 3) {
+		refresh_flags(cpu);
+		cpu->cc.mask = 0;
+		return cpu->flags;
+	}
+	return 0;
+}
+
+/* a segment register loaded (MOV, POP, LES...: as PD_LOAD_SEG): the null segments' mask then, with JIT_FLAT if
+ * ES SS DS aren't all based at 0 (as s9's: the code goes on while it's the same); -1 for a fault (tiny386's
+ * then: set_seg changes nothing before one). fast_exec takes the null segments again after (jit_seg_loaded) */
+static bool jit_seg_loaded;
+static int jit_h_seg(CPUI386 *cpu, int sg, int sel)
+{
+	if (!set_seg(cpu, sg, sel)) return -1;
+	jit_seg_loaded = true;
+	int m = fast_nullsegs(cpu);
+	if (cpu->seg[SEG_ES].base | cpu->seg[SEG_SS].base | cpu->seg[SEG_DS].base) m |= 0x80;   /* JIT_FLAT */
+	return m;
+}
 static int jit_h_cf(CPUI386 *cpu) { return fast_get_CF(cpu); }
 static void jit_h_keep_cf(CPUI386 *cpu)
 {
@@ -1307,12 +1384,23 @@ static bool jit_shift(struct jit_ctx *c, const struct pd_uop *u, int op, bool me
 	return true;
 }
 
-/* handler index of an uop */
+/* handler index of an uop (by a hash of the handlers' addresses: a search of all of them cost a compile more
+ * than the rest of it) */
+#define JIT_HIDX 1024   /* a power of 2, over PD_N */
+static u16 jit_hidx[JIT_HIDX];   /* an index + 1, 0 for none */
+static inline unsigned jit_hhash(const void *h) { return ((u32) (uintptr_t) h * 2654435761u) >> (32 - 10); }
 static int jit_index(const void *h)
 {
-	for (int i = 0; i < PD_N; i++)
-		if (pd_h[i] == h) return i;
-	return -1;
+	if (!jit_hidx[jit_hhash(pd_h[0])])
+		for (int i = 0; i < PD_N; i++)
+			for (unsigned j = jit_hhash(pd_h[i]);; j = (j + 1) & (JIT_HIDX - 1)) {
+				if (!jit_hidx[j]) { jit_hidx[j] = i + 1; break; }
+				if (pd_h[jit_hidx[j] - 1] == pd_h[i]) break;   /* (two names for one: the first) */
+			}
+	for (unsigned j = jit_hhash(h);; j = (j + 1) & (JIT_HIDX - 1)) {
+		if (!jit_hidx[j]) return -1;
+		if (pd_h[jit_hidx[j] - 1] == h) return jit_hidx[j] - 1;
+	}
 }
 
 /* one uop (false: not one the code knows) */
@@ -1610,6 +1698,133 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 		XORI(R_A0, R_A0, 1);
 		jit_set_flag(c, R_A0, CF);
 		return true;
+	case PD_div_rb: case PD_div_rw: case PD_div_rd: case PD_div_mb: case PD_div_mw: case PD_div_md:
+	case PD_idiv_rb: case PD_idiv_rw: case PD_idiv_rd: case PD_idiv_mb: case PD_idiv_mw: case PD_idiv_md: {
+		/* the helper (a #DE: before the uop), EAX EDX back from gprx */
+		const bool sgn = hi >= PD_idiv_rb, mem = ((hi - (sgn ? PD_idiv_rb : PD_div_rb)) / 3) & 1;
+		const int sz = 1 << ((hi - (sgn ? PD_idiv_rb : PD_div_rb)) % 3);
+		jit_flush(c);   /* (a3 a4 a5 are the helper's then) */
+		jit_ld_rm(c, u, mem, R_A1, sz, false, false);
+		MV(R_A2, G(0));
+		MV(R_A3, G(2));
+		ADDI(R_A4, R_ZERO, sz | (sgn ? 8 : 0));
+		jit_call(c, (const void *) jit_h_div);
+		jit_exit_if(c, BEQ, R_A0, R_ZERO);
+		LW(G(0), R_S0, OFF(gprx[0].r32));
+		LW(G(2), R_S0, OFF(gprx[2].r32));
+		if (!sgn && sz < 4) c->cc_op = c->cc_mask = -1;   /* (the quirks' ZF) */
+		return true;
+	}
+	case PD_pushaw: case PD_pushad: {
+		const int sz = hi == PD_pushaw ? 2 : 4;
+		jit_stack(c, R_A1, -8 * sz, 8 * sz, true, R_A2);
+		for (int i = 0; i < 8; i++) {
+			const int v = jit_rd(c, R_T0, sz, i, false);   /* (ESP: the one before) */
+			if (sz == 4) SW(v, R_A1, 28 - 4 * i); else SH(v, R_A1, 14 - 2 * i);
+		}
+		jit_set_sp(c, R_A2);
+		return true;
+	}
+	case PD_popaw: case PD_popad: {
+		const int sz = hi == PD_popaw ? 2 : 4;
+		jit_stack(c, R_A1, 0, 8 * sz, false, R_A2);
+		for (int i = 0; i < 8; i++) {
+			if (i == 4) continue;
+			if (sz == 4) LW(G(i), R_A1, 28 - 4 * i);
+			else { LHU(R_T0, R_A1, 14 - 2 * i); jit_st_reg(c, R_T0, 2, i); }
+		}
+		ADDI(R_T0, G(4), 8 * sz);
+		jit_set_sp(c, R_T0);
+		return true;
+	}
+	case PD_enterw: case PD_enterd: {
+		/* (level 0) push EBP, EBP := the new ESP, ESP -= the frame's size */
+		const int sz = hi == PD_enterw ? 2 : 4;
+		jit_stack(c, R_A1, -sz, sz, true, R_A2);
+		jit_st_mem(c, jit_rd(c, R_T0, sz, 5, false), sz, R_A1);
+		jit_st_reg(c, R_A2, sz, 5);
+		jit_li(jb, R_T0, (u16) u->i);
+		SUB(R_T0, R_A2, R_T0);
+		jit_set_sp(c, R_T0);
+		return true;
+	}
+	case PD_cli:
+		/* IF := 0 (IOPL below CPL: tiny386's #GP) */
+		LW(R_T0, R_S0, OFF(flags));
+		LW(R_T1, R_S0, OFF(cpl));
+		SRLI(R_T2, R_T0, 12);
+		ANDI(R_T2, R_T2, 3);
+		jit_exit_if(c, BLT, R_T2, R_T1);
+		ANDI(R_T0, R_T0, ~IF);
+		SW(R_T0, R_S0, OFF(flags));
+		return true;
+	case PD_pushfw: case PD_pushfd: {
+		const int sz = hi == PD_pushfw ? 2 : 4;
+		jit_call(c, (const void *) jit_h_flags);
+		jit_exit_if(c, BEQ, R_A0, R_ZERO);
+		c->cc_op = -1;
+		c->cc_mask = 0;   /* (all in flags now) */
+		c->ks = KS_NONE;
+		if (sz == 4) { jit_li(jb, R_T0, ~(u32) (RF | VM)); AND(R_A0, R_A0, R_T0); }
+		jit_stack(c, R_A1, -sz, sz, true, R_A2);
+		jit_st_mem(c, R_A0, sz, R_A1);
+		jit_set_sp(c, R_A2);
+		return true;
+	}
+	case PD_mov_rs:
+		LW(R_T0, R_S0, OFF(seg[u->r].sel));
+		jit_st_reg(c, R_T0, u->i ? 2 : 4, u->rm);
+		return true;
+	case PD_mov_ms:
+		jit_mem(c, u, R_A1, 2, true);
+		LW(R_T0, R_S0, OFF(seg[u->r].sel));
+		jit_st_mem(c, R_T0, 2, R_A1);
+		return true;
+	case PD_push_sw: case PD_push_sd: {
+		/* (a 32-bit push stores the selector's two bytes) */
+		const int sz = hi == PD_push_sw ? 2 : 4;
+		jit_stack(c, R_A1, -sz, 2, true, R_A2);
+		LW(R_T0, R_S0, OFF(seg[u->r].sel));
+		jit_st_mem(c, R_T0, 2, R_A1);
+		jit_set_sp(c, R_A2);
+		return true;
+	}
+	case PD_mov_sr: case PD_mov_sm: case PD_pop_sw: case PD_pop_sd: case PD_lesw: case PD_lesd: {
+		/* the selector in a2 (LES...: the offset kept), the helper; a fault: before the uop; other null segments
+		 * or bases (s9): out after it */
+		const bool les = hi == PD_lesw || hi == PD_lesd;
+		const int sg = les ? (int) u->i : u->r, sz = hi == PD_lesd ? 4 : 2;
+		if (sg != SEG_ES && sg != SEG_DS && sg != SEG_FS && sg != SEG_GS) return false;   /* (SS, CS: tiny386's) */
+		if (hi == PD_mov_sr) {
+			const int v = jit_rd(c, R_T0, 2, u->rm, false);
+			if (v != R_A2) MV(R_A2, v);
+		} else if (hi == PD_mov_sm) {
+			jit_mem(c, u, R_A1, 2, false);
+			LHU(R_A2, R_A1, 0);
+		} else if (les) {
+			jit_mem(c, u, R_A1, sz + 2, false);
+			jit_ld_mem(c, R_T0, sz, R_A1, false);
+			SW(R_T0, R_SP, JF_TMP);
+			LHU(R_A2, R_A1, sz);
+		} else {
+			jit_stack(c, R_A1, 0, 2, false, R_A2);
+			LHU(R_A2, R_A1, 0);
+		}
+		ADDI(R_A1, R_ZERO, sg);
+		jit_call(c, (const void *) jit_h_seg);
+		jit_exit_if(c, BLT, R_A0, R_ZERO);
+		if (les) {
+			LW(R_T0, R_SP, JF_TMP);
+			jit_st_reg(c, R_T0, sz, u->r);
+		} else if (hi == PD_pop_sw || hi == PD_pop_sd) {
+			ADDI(R_T0, G(4), hi == PD_pop_sw ? 2 : 4);
+			jit_set_sp(c, R_T0);
+		}
+		c->k = k + 1;
+		jit_exit_if(c, BNE, R_A0, R_S9);
+		c->k = k;
+		return true;
+	}
 	case PD_cld: case PD_std:
 		LW(R_T0, R_S0, OFF(flags));
 		if (hi == PD_cld) ANDI(R_T0, R_T0, ~DF); else ORI(R_T0, R_T0, DF);
@@ -1771,7 +1986,44 @@ static bool jit_shared(void)
 	if (eb.full) return false;
 	jit_code_sync(jit_code, (eb.p - jit_code) * 4);
 	jit_first = jit_free = eb.p;
+	jit_clear = jit_code + jit_code_bytes / 4;
 	return true;
+}
+
+/* Room for a block's code at jit_free. The code is a ring: when its end is near, the blocks are written from
+ * the start again, the oldest code (JIT_EVICT at a time) taken from its blocks first; they are compiled again
+ * when they've run JIT_HOT times more. (All code went at once before: Windows 95 had the hot loops of Golf
+ * compiled again every 10 s.) Code reaches other blocks' code only through their jit[] (the chains load it),
+ * and every block with code is a tenured one: those are all that need looking at. */
+#ifndef JIT_EVICT
+#define JIT_EVICT (64 << 10)
+#endif
+static void jit_evict(const u32 *from, const u32 *to)
+{
+	for (int s = 0; s < PD_TSEGS; s++)
+		for (u8 *p = PD_TSEG(s); p < pd_tseg_end[s];) {
+			struct pd_block *bk = (struct pd_block *) p;
+			p += PD_SIZE(bk);
+			for (int i = 0; i < 2; i++)
+				if ((const u32 *) bk->jit[i] >= from && (const u32 *) bk->jit[i] < to) {
+					bk->jit[i] = NULL;
+					bk->jit_done &= ~(1 << i);
+					bk->jit_hits = 0;
+				}
+		}
+}
+static void jit_room(void)
+{
+	u32 *const end = jit_code + jit_code_bytes / 4;
+	if (jit_free + JIT_BLOCK_MOST / 4 > end) {
+		jit_free = jit_clear = jit_first;
+		jit_st.flushes++;
+	}
+	while (jit_clear < jit_free + JIT_BLOCK_MOST / 4) {
+		u32 *const to = end - jit_clear > JIT_EVICT / 4 ? jit_clear + JIT_EVICT / 4 : end;
+		jit_evict(jit_clear, to);
+		jit_clear = to;
+	}
 }
 
 /* compile bk's uops (from the first, as far as known ones go): bk->jit, or bk->jit_done if not worth it */
@@ -1786,16 +2038,7 @@ static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintpt
 		if (jit_code_bytes > JIT_CODE_MOST) jit_code_bytes = JIT_CODE_MOST;
 		if (!jit_code || jit_code_bytes < 4 * JIT_BLOCK_MOST || !jit_shared()) { jit_failed = true; return; }
 	}
-	if (jit_free + JIT_BLOCK_MOST / 4 > jit_code + jit_code_bytes / 4) {
-		/* full: all code goes (the shared parts stay); pd_ep too (a block's code is current while its ep is) */
-		jit_free = jit_first;
-		jit_gen++;
-		pd_ep++;
-		jit_st.flushes++;
-		bk->jit_gen = jit_gen;
-		bk->jit_done = 1 << sp16;
-		bk->jit_segs = 0;
-	}
+	jit_room();
 	/* (c is big with the cold parts' lists; an uop only adds to them, and only between uops does jit_cold_flush
 	 * change them: so the state before an uop is the scalars before the lists, and the lists' lengths) */
 #define JIT_CTX_HEAD offsetof(struct jit_ctx, xbr)
@@ -1868,7 +2111,7 @@ const int jit_pd_n = PD_N;
 static inline int jit_enter(CPUI386 *cpu, struct pd_block *bk, struct jit_run *r)
 {
 	const int sp16 = r->sp_mask0 != 0xffffffffu;
-	/* (the segments' bases don't change while the code runs: it loads none) */
+	/* (the segments' bases change while the code runs only by a load that leaves s9's mask the same: jit_h_seg) */
 	if (cpu->seg[SEG_ES].base | cpu->seg[SEG_SS].base | cpu->seg[SEG_DS].base) r->nullsegs |= JIT_FLAT;
 	if (bk->jit_gen != jit_gen) {
 		bk->jit[0] = bk->jit[1] = NULL;
@@ -1879,6 +2122,8 @@ static inline int jit_enter(CPUI386 *cpu, struct pd_block *bk, struct jit_run *r
 	}
 	if (!bk->jit[sp16]) {
 		if ((bk->jit_done >> sp16 & 1) || ++bk->jit_hits < JIT_HOT) return 0;
+		if (PD_NURSED(bk))   /* (now it stays when the nursery goes) */
+			r->bk = bk = pd_tenure(bk);
 		jit_compile(cpu, bk, r->sp_mask0, r->ipd, !(r->nullsegs & JIT_FLAT));
 		if (!bk->jit[sp16]) return 0;
 	}
