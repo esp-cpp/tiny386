@@ -1359,6 +1359,43 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 			return true;
 		}
 	}
+	/* LODS STOS MOVS without REP (16- or 32-bit addresses; b w d): the accesses checked first, then the copy,
+	 * then SI and DI on by the size, back if DF */
+	if (hi >= PD_lods16b && hi <= PD_movs32d) {
+		const int f = (hi - PD_lods16b) / 6, a16 = (hi - PD_lods16b) % 6 < 3, sz = 1 << ((hi - PD_lods16b) % 3);
+		if (f != 1) {   /* LODS, MOVS: from sg:SI */
+			int off = G(6);
+			if (a16) { SLLI(R_T5, G(6), 16); SRLI(R_T5, R_T5, 16); off = R_T5; }
+			jit_ptr(c, R_A1, u->sg, off, sz, false);
+		}
+		if (f != 0) {   /* STOS, MOVS: to ES:DI */
+			int off = G(7);
+			if (a16) { SLLI(R_T5, G(7), 16); SRLI(R_T5, R_T5, 16); off = R_T5; }
+			jit_ptr(c, R_A2, SEG_ES, off, sz, true);
+		}
+		if (f == 0) {
+			jit_ld_mem(c, R_T0, sz, R_A1, false);
+			jit_st_reg(c, R_T0, sz, 0);
+		} else if (f == 1) {
+			jit_st_mem(c, jit_rd(c, R_T0, sz, 0, false), sz, R_A2);
+		} else {
+			jit_ld_mem(c, R_T0, sz, R_A1, false);
+			jit_st_mem(c, R_T0, sz, R_A2);
+		}
+		/* t1: the step, sz or -sz by DF */
+		LW(R_T0, R_S0, OFF(flags));
+		SRLI(R_T0, R_T0, __builtin_ctz(DF));
+		ANDI(R_T0, R_T0, 1);
+		SLLI(R_T0, R_T0, sz == 1 ? 1 : sz == 2 ? 2 : 3);
+		ADDI(R_T1, R_ZERO, sz);
+		SUB(R_T1, R_T1, R_T0);
+		for (int r = 6; r <= 7; r++) {
+			if ((r == 6 && f == 1) || (r == 7 && f == 0)) continue;
+			if (a16) { ADD(R_T2, G(r), R_T1); jit_st_reg(c, R_T2, 2, r); }
+			else ADD(G(r), G(r), R_T1);
+		}
+		return true;
+	}
 	/* ALU: add or adc sbb and sub xor cmp test, each rr rm mr ri mi x b w d */
 	if (hi >= PD_add_rrb && hi <= PD_test_mid) {
 		const int a = (hi - PD_add_rrb) / 15, f = (hi - PD_add_rrb) % 15 / 3, sz = 1 << ((hi - PD_add_rrb) % 3);
@@ -1674,7 +1711,7 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 		return true;
 	}
 	if (hi == PD_x87_memg) {
-		/* the others: fpu_exec2 (its stores tiny386's: may advance pd_ep, so back to fast_exec after it) */
+		/* the others: fpu_exec2 (its stores tiny386's: they may mark blocks, this one too, so back to fast_exec after it) */
 		{
 			const int off = jit_ea(c, u, R_A2);
 			if (off != R_A2) MV(R_A2, off);

@@ -3,7 +3,7 @@
 
 The program runs as a "kernel" through linuxstart (protected mode, flat segments, interrupts off, at
 0x100000): it loops over a random body of the instructions the recompiler knows (MOV, the ALU ops, INC DEC,
-PUSH POP, LEA, MOVZX MOVSX, Jcc forward, CALL RET) mixed with ones it doesn't (shifts, SETcc, ADC SBB, XCHG,
+PUSH POP, LEA, MOVZX MOVSX, Jcc forward, CALL RET, LODS STOS MOVS) mixed with ones it doesn't (shifts, SETcc, ADC SBB, XCHG,
 NOT NEG): every register but ESP and EBP, 8 16 and 32-bit forms, memory through EBP (a buffer at 2 MB),
 [EBP + ESI*4 + d] with ESI masked first. At the end it stores the registers and flags at 0x220000 and halts.
 Runs with and without the recompiler must leave the same RAM.
@@ -257,6 +257,15 @@ def one(depth):
         if W16:   # (32-bit addressing: [esp+d8], SP's slots of 2 bytes)
             return b'\x67' + rnd.choice([b'\x8b', b'\x89']) + modrm(1, r, 4) + b'\x24' + bytes([2 * rnd.randrange(depth)]), 0
         return rnd.choice([b'\x8b', b'\x89']) + modrm(1, r, 4) + b'\x24' + bytes([4 * rnd.randrange(depth)]), 0
+    if k == 33:  # LODS STOS MOVS without REP: SI and DI set into the buffer first (DF as it is)
+        op = rnd.choice([0xac, 0xaa, 0xa4]) + w
+        so, do = rnd.randrange(0x100, 0x800), rnd.randrange(0x100, 0x800)
+        if W16:   # (ES is the buffer's segment: the source through it too)
+            return b'\xbe' + struct.pack('<H', so) + b'\xbf' + struct.pack('<H', do) + \
+                (b'\x26' if op < 0xaa or op >= 0xac else b'') + p + bytes([op]), 0
+        base = BUF - (0x1000 if 'seg' in ENV else 0)   # (DS ES based at 0x1000 with seg)
+        over = rnd.choice([b'', b'\x26', b'\x3e']) if op < 0xaa or op >= 0xac else b''
+        return b'\xbe' + struct.pack('<I', base + so) + b'\xbf' + struct.pack('<I', base + do) + over + p + bytes([op]), 0
     return b'\x90', 0
 
 def body():

@@ -8,10 +8,10 @@
  * An instruction the decoder doesn't know runs in fast_ops.h's handler (pd_classic); the block goes on after
  * it, or ends there if it may write memory.
  *
- * A block keeps a copy of its code and compares it before it runs if something may have written it:
- * a uop's store to a 128-byte line with blocks' code marks the blocks it overlaps (they decode the written
- * instructions again: self-modifying code), and anything else (fast_ops.h handlers, tiny386, devices)
- * advances pd_ep, which has all blocks compared once.
+ * A block keeps a copy of its code and compares it before it runs if something may have written it: a
+ * store to a 128-byte line with blocks' code marks the blocks it overlaps, a uop's (they decode the written
+ * instructions again: self-modifying code) or anything else's (fast_ops.h handlers, tiny386, devices:
+ * fast_ram_written). pd_ep advances when all blocks must be compared (the recompiler's flush, a reset).
  */
 
 #ifndef FAST_PD_SIZE
@@ -20,6 +20,9 @@
 #define PD_HASH 8192
 #define PD_MAX 48                /* uops in a block, the end included */
 #define PD_MAXB 256              /* code bytes in a block at most (pd_wrote looks this far back) */
+#ifndef PD_SEEN
+#define PD_SEEN 16384            /* places counted by pd_again (a power of 2) */
+#endif
 
 /* A uop. Memory operand: (*b + (*x << scl) + d) & (0xffffffff >> ams) in segment sg, b and x pointing at
  * registers or pd_zero. r, rm: registers. i: immediate, jump displacement or shift count.
@@ -72,6 +75,8 @@ static struct pd_block **pd_hash;
 static unsigned pd_gen;            /* +1 when all blocks go (link slots in them must not be written then) */
 static u32 pd_ep;                  /* advanced when anything but a uop may have written code */
 static u32 *pd_codeln;             /* per RAM page: a bit per 128-byte line with blocks' code */
+static const u8 *pd_phys;          /* the RAM the blocks are in (pd_init) */
+static u8 pd_seen[PD_SEEN];        /* places run once since the blocks were emptied (pd_again) */
 static struct pd_block **pd_lnblk; /* per 128-byte line of RAM: blocks starting there */
 static uword pd_ram;
 static const void *const *pd_h;    /* handler addresses (fast_exec's pd_tab) */
@@ -131,6 +136,7 @@ static void pd_flush(void)
 	memset(pd_hash, 0, sizeof(*pd_hash) * PD_HASH);
 	memset(pd_codeln, 0, (pd_ram >> 12) * sizeof(*pd_codeln));
 	memset(pd_lnblk, 0, (pd_ram >> 7) * sizeof(*pd_lnblk));
+	memset(pd_seen, 0, sizeof(pd_seen));
 	pd_free = pd_arena;
 	pd_gen++;
 }
@@ -170,23 +176,31 @@ static bool pd_init(CPUI386 *cpu)
 		return false;
 	owner = cpu;
 	mem = cpu->phys_mem;
+	pd_phys = cpu->phys_mem;
 	pd_ram = ram;
 	pd_flush();
 	return true;
 }
 
 
-/* RAM written outside the uops (tiny386, fast_ops.h, DMA): a line with blocks' code there has them all compared
- * before they run again (pd_ep). (A uop's store marks the blocks it wrote instead: pd_wrote.) */
+static noinline void pd_wrote(uword a, int n, struct pd_block *cur, const struct pd_uop *u, const void *leave,
+			      const u8 *phys);
+
+/* RAM written outside the uops (tiny386, fast_ops.h, DMA): the blocks with code in a line written are compared
+ * before they run again, as a uop's store marks them (pd_wrote; not all blocks, by pd_ep: Windows 95 had all
+ * compared and their recompiled jumps unlinked some 250 times a second). None of them is running: a handler
+ * that may write memory ends its block. */
 static void fast_ram_written(uint32_t addr, uint32_t n)
 {
 	if (!pd_codeln || !n || addr >= pd_ram)
 		return;
-	uint32_t a = addr >> 7, e = (n > pd_ram - addr ? pd_ram - 1 : addr + n - 1) >> 7;
-	for (; a <= e; a++)
+	if (n > pd_ram - addr)
+		n = pd_ram - addr;
+	const uint32_t end = addr + n;
+	for (uint32_t a = addr >> 7, e = (end - 1) >> 7; a <= e; a++)
 		if (pd_codeln[a >> 5] >> (a & 31) & 1) {
-			pd_ep++;
-			return;
+			const uint32_t lo = a << 7 > addr ? a << 7 : addr, hi = (a + 1) << 7 < end ? (a + 1) << 7 : end;
+			pd_wrote(lo, hi - lo, NULL, NULL, NULL, pd_phys);
 		}
 }
 void cpu_ram_written(uint32_t addr, uint32_t n) { fast_ram_written(addr, n); }
@@ -807,17 +821,31 @@ static bool pd_redo(CPUI386 *cpu, struct pd_block *bk, const u8 *lim)
 	return true;
 }
 
-/* the block for the code at host as it is now, made if needed. Blocks of older code stay (programs
- * and overlays take turns at the same addresses). */
+/* has code at host run before (since the blocks were last emptied)? The first time it runs as it is, not
+ * decoded into a block: code that runs once (as much of Windows 95's) would fill the blocks' memory, and
+ * decoding it costs more than running it. (A count per hashed place: two places sharing one have blocks
+ * sooner, never later.) */
+static inline bool pd_again(const u8 *host)
+{
+	u8 *const n = &pd_seen[((uintptr_t) host ^ ((uintptr_t) host >> 14)) & (PD_SEEN - 1)];
+	if (*n) return true;
+	*n = 1;
+	return false;
+}
+
+/* the block for the code at host as it is now, made if needed (the second time it runs: pd_again; NULL the
+ * first). Blocks of older code stay (programs and overlays take turns at the same addresses). */
 static struct pd_block *pd_get(CPUI386 *cpu, const u8 *host, const u8 *lim, bool code16)
 {
 	struct pd_block *old = NULL;
 	for (struct pd_block *bk = pd_hash[pd_hash_of(host)]; bk; bk = bk->hnext)
 		if (bk->host == host && bk->code16 == code16 && (uintptr_t) (host + bk->span) < (uintptr_t) lim) {
-			if (pd_same(bk)) return bk;
+			/* (unchanged while its ep is pd_ep: a store to its code marks it, fast_ram_written and pd_wrote) */
+			if (bk->ep == pd_ep || pd_same(bk)) return bk;
 			if (!old) old = bk;
 		}
 	if (old && pd_redo(cpu, old, lim)) return old;
+	if (!old && !pd_again(host)) return NULL;
 	return pd_build(cpu, host, lim, code16);
 }
 

@@ -449,8 +449,8 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 	 * them), so blocks only for more steps than that; fewer (single steps) are exact. (Stopping exactly costs 13%
 	 * on an ESP32-P4: slices then end inside blocks, and the next one starts new blocks there.) */
 	const bool pd_on = stepcount > PD_MAX && pd_init(cpu);
-	/* (RAM written outside the uops since: tiny386, devices, fast_ops.h below, advanced pd_ep if it had
-	 * blocks' code: fast_ram_written) */
+	/* (RAM written outside the uops since: tiny386, devices, fast_ops.h below, marked the blocks whose code
+	 * it wrote: fast_ram_written) */
 #define PD_UNCALL do { if (pd_call) { pd_call = false; steps += pd_saved; } } while (0)
 #define PD_GO_ON (!cpu->halt && (cpu->flags & VM) == vm0 && !(cpu->intr && (cpu->flags & IF)))
 #define PD_ENTER do { if (pd_on) goto pd_enter; } while (0)
