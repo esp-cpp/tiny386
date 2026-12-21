@@ -419,7 +419,7 @@ static u32 *jit_slow_stub(struct jit_buf *jb, int code16, int sp16)
 	LBU(R_T2, R_T0, (int) offsetof(struct pd_block, code16));
 	if (code16) ADDI(R_T2, R_T2, -1);
 	jfix_branch(jb, &f, BNE, R_T2, R_ZERO);
-	LHU(R_T2, R_T0, (int) offsetof(struct pd_block, span));
+	LBU(R_T2, R_T0, (int) offsetof(struct pd_block, span));
 	ADD(R_T2, R_T2, R_T1);
 	jfix_branch(jb, &f, BGEU, R_T2, R_T4);               /* its last instruction past the window */
 	LW(R_T2, R_T0, (int) offsetof(struct pd_block, ep));
@@ -628,28 +628,27 @@ static void jit_sext(struct jit_ctx *c, int r, int sz)
 	SRAI(r, r, 32 - 8 * sz);
 }
 
-/* the guest register a memory operand's base or index points at (PD_EA), or -1 (pd_zero) */
-static int jit_ea_reg(const struct jit_ctx *c, const u32 *p)
+/* the guest register of a memory operand's base or index (PD_EA), or -1 (PD_NOREG) */
+static int jit_ea_reg(u8 o)
 {
-	if (p == &pd_zero) return -1;
-	return (int) (((const u8 *) p - (const u8 *) &c->cpu->gprx[0]) / sizeof(c->cpu->gprx[0]));
+	return o == PD_NOREG ? -1 : o >> 2;
 }
 
 /* the offset of uop u's memory operand (PD_EA): the register it is in (d, or the guest's register itself) */
 static int jit_ea(struct jit_ctx *c, const struct pd_uop *u, int d)
 {
 	struct jit_buf *jb = &c->b;
-	const int rb = jit_ea_reg(c, u->b), rx = jit_ea_reg(c, u->x);
+	const int rb = jit_ea_reg(u->b), rx = jit_ea_reg(u->x), scl = PD_SCL(u);
 	int s = -1;
 	if (rb >= 0 && rx >= 0) {
 		int x = G(rx);
-		if (u->scl) { SLLI(R_T6, x, u->scl); x = R_T6; }
+		if (scl) { SLLI(R_T6, x, scl); x = R_T6; }
 		ADD(d, G(rb), x);
 		s = d;
 	} else if (rb >= 0) {
 		s = G(rb);
 	} else if (rx >= 0) {
-		if (u->scl) { SLLI(d, G(rx), u->scl); s = d; }
+		if (scl) { SLLI(d, G(rx), scl); s = d; }
 		else s = G(rx);
 	}
 	const s32 disp = (s32) u->d;
@@ -663,7 +662,7 @@ static int jit_ea(struct jit_ctx *c, const struct pd_uop *u, int d)
 		ADD(d, s, R_T6);
 		s = d;
 	}
-	if (u->ams == 16) {
+	if (u->sa & PD_A16) {
 		SLLI(d, s, 16);
 		SRLI(d, d, 16);
 		s = d;
@@ -814,7 +813,7 @@ static void jit_cold_flush(struct jit_ctx *c, bool over)
 static void jit_mem(struct jit_ctx *c, const struct pd_uop *u, int d, int size, bool wr)
 {
 	const int off = jit_ea(c, u, R_T5);
-	jit_ptr(c, d, u->sg, off, size, wr);
+	jit_ptr(c, d, PD_SG(u), off, size, wr);
 }
 
 /* the stack slot at SP + disp into d (PD_STACK), for the mask the block was compiled for; newsp: SP + disp */
@@ -1384,25 +1383,6 @@ static bool jit_shift(struct jit_ctx *c, const struct pd_uop *u, int op, bool me
 	return true;
 }
 
-/* handler index of an uop (by a hash of the handlers' addresses: a search of all of them cost a compile more
- * than the rest of it) */
-#define JIT_HIDX 1024   /* a power of 2, over PD_N */
-static u16 jit_hidx[JIT_HIDX];   /* an index + 1, 0 for none */
-static inline unsigned jit_hhash(const void *h) { return ((u32) (uintptr_t) h * 2654435761u) >> (32 - 10); }
-static int jit_index(const void *h)
-{
-	if (!jit_hidx[jit_hhash(pd_h[0])])
-		for (int i = 0; i < PD_N; i++)
-			for (unsigned j = jit_hhash(pd_h[i]);; j = (j + 1) & (JIT_HIDX - 1)) {
-				if (!jit_hidx[j]) { jit_hidx[j] = i + 1; break; }
-				if (pd_h[jit_hidx[j] - 1] == pd_h[i]) break;   /* (two names for one: the first) */
-			}
-	for (unsigned j = jit_hhash(h);; j = (j + 1) & (JIT_HIDX - 1)) {
-		if (!jit_hidx[j]) return -1;
-		if (pd_h[jit_hidx[j] - 1] == h) return jit_hidx[j] - 1;
-	}
-}
-
 /* one uop (false: not one the code knows) */
 static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 {
@@ -1454,7 +1434,7 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 		if (f != 1) {   /* LODS, MOVS: from sg:SI */
 			int off = G(6);
 			if (a16) { SLLI(R_T5, G(6), 16); SRLI(R_T5, R_T5, 16); off = R_T5; }
-			jit_ptr(c, R_A1, u->sg, off, sz, false);
+			jit_ptr(c, R_A1, PD_SG(u), off, sz, false);
 		}
 		if (f != 0) {   /* STOS, MOVS: to ES:DI */
 			int off = G(7);
@@ -1561,7 +1541,7 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 	}
 	case PD_jmp16: case PD_jmp32:
 		jit_flush(c);
-		jit_jump_rel(c, k + 1, &u->link, bk->host + u[1].ip, (s32) u->i);
+		jit_jump_rel(c, k + 1, &u->link, bk->host + u[1].ip, (s32) u->d);
 		c->dead = true;
 		return true;
 	case PD_call16: case PD_call32: {
@@ -1572,7 +1552,7 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 		jit_set_sp(c, R_A2);
 		jit_st_mem(c, R_T0, sz, R_A1);
 		jit_flush(c);
-		jit_jump_rel(c, k + 1, &u->link, bk->host + u[1].ip, (s32) u->i);
+		jit_jump_rel(c, k + 1, &u->link, bk->host + u[1].ip, (s32) u->d);
 		c->dead = true;
 		return true;
 	}
@@ -1580,7 +1560,7 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 		const int sz = hi == PD_ret16 || hi == PD_reti16 ? 2 : 4;
 		jit_stack(c, R_A1, 0, sz, false, R_A2);
 		jit_ld_mem(c, R_T0, sz, R_A1, false);
-		const int pop = sz + (hi == PD_reti16 || hi == PD_reti32 ? (u16) u->i : 0);
+		const int pop = sz + (hi == PD_reti16 || hi == PD_reti32 ? (u16) u->d : 0);
 		if (pop < 2048) ADDI(R_A2, R_A2, pop);
 		else { jit_li(jb, R_T1, pop); ADD(R_A2, R_A2, R_T1); }
 		jit_set_sp(c, R_A2);
@@ -1879,7 +1859,7 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 		} else {
 			jfix_branch(jb, &f, BNE, jit_rd(c, R_T1, sz, 1, false), R_ZERO);
 		}
-		jit_jump_rel_taken(c, k + 1, &u->link, bk->host + u[1].ip, (s32) u->i);
+		jit_jump_rel_taken(c, k + 1, &u->link, bk->host + u[1].ip, (s32) u->d);
 		jfix_bind(jb, &f);
 		return true;
 	}
@@ -1931,7 +1911,7 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 			const int off = jit_ea(c, u, R_A2);
 			if (off != R_A2) MV(R_A2, off);
 		}
-		jit_li(jb, R_A1, (u32) (u->i | u->r << 3 | (u->rm & 1) << 6 | u->sg << 8));
+		jit_li(jb, R_A1, (u32) (u->i | u->r << 3 | (u->rm & 1) << 6 | PD_SG(u) << 8));
 		jit_call(c, (const void *) jit_h_x87_memg);
 		jit_exit_if(c, BEQ, R_A0, R_ZERO);
 		c->cc_op = c->cc_mask = -1;
@@ -1947,7 +1927,7 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 		struct jit_fixes f = { .n = 0 };
 		jit_cond(c, (hi - PD_j16_0) & 15);
 		jfix_branch(jb, &f, BEQ, R_T0, R_ZERO);
-		jit_jump_rel_taken(c, k + 1, &u->link, bk->host + u[1].ip, (s32) u->i);
+		jit_jump_rel_taken(c, k + 1, &u->link, bk->host + u[1].ip, (s32) u->d);
 		jfix_bind(jb, &f);
 		return true;
 	}
@@ -2068,7 +2048,7 @@ static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintpt
 		keep.nx = c.nx;
 		keep.nj = c.nj;
 		keep.nji = c.nji;
-		if (!jit_uop(&c, u, jit_index(u->h))) {
+		if (!jit_uop(&c, u, u->op)) {
 			memcpy(&c, keep.head, JIT_CTX_HEAD);
 			c.nx = keep.nx;
 			c.nj = keep.nj;
@@ -2135,7 +2115,7 @@ static inline int jit_enter(CPUI386 *cpu, struct pd_block *bk, struct jit_run *r
 	jit_st.ran += steps - r->steps + (k > 0 ? k : 0);
 #ifdef JIT_EXIT_STATS
 	/* why the code returned: the uop it stopped before (k >= 0), or a jump it didn't follow */
-	if (k >= 0) jit_exit_uop[jit_index(r->bk->u[k].h)]++;
+	if (k >= 0) jit_exit_uop[r->bk->u[k].op]++;
 	else if (r->steps < 0) jit_exit_steps++;
 	else {
 		jit_exit_jump++;

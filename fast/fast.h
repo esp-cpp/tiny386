@@ -405,6 +405,7 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 #define PD_LABEL(n) [PD_##n] = &&pd_##n,
 	static const void *const pd_tab[PD_N] = { PD_LIST(PD_LABEL) };
 #undef PD_LABEL
+#define PD_DISPATCH goto *pd_tab[pu->op]   /* (the uop's handler) */
 #endif
 
 	/* virtual-8086 mode runs as real mode, but traps (INT, IRET, I/O, IF with IOPL < 3) go to tiny386 */
@@ -444,7 +445,6 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 	const u8 *bh = NULL;
 	bool pd_call = false;         /* in pd_classic: one instruction by the handlers below, pd_saved steps left */
 	int pd_saved = 0;
-	pd_h = pd_tab;
 	/* a block checks the steps left at its end: up to PD_MAX - 1 instructions more than asked (cpu->cycle counts
 	 * them), so blocks only for more steps than that; fewer (single steps) are exact. (Stopping exactly costs 13%
 	 * on an ESP32-P4: slices then end inside blocks, and the next one starts new blocks there.) */
@@ -643,7 +643,7 @@ out:	/* steps done; pc: the next instruction */
 		if (PD_GO_ON) {
 			if (pc == bh + pu[1].ip) {
 				pu++;
-				goto *pu->h;
+				PD_DISPATCH;
 			}
 			goto pd_go;
 		}

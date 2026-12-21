@@ -37,6 +37,7 @@ struct CPUI386 {
 		u16 r16;
 		u8 r8[2];
 	} gprx[8];
+	u32 gprx_zero;   /* (always 0: fast_pd.h's memory operands with no base or index register read it) */
 #else
 	uword gpr[8];
 #endif
