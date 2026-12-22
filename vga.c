@@ -166,6 +166,8 @@ struct VGAState {
     bool blink_visible;             /* blinking characters, now */
     /* where the text was last drawn; last_text_w1 -1: just cleared */
     int last_text_x1, last_text_y1, last_text_w1, last_text_h1;
+    /* where the picture (text or graphics) was last drawn: vga_picture() */
+    int pic_x, pic_y, pic_w, pic_h;
 
     /* VBE extension */
     uint16_t vbe_index;
@@ -956,6 +958,10 @@ static void vga_text_refresh(VGAState *s,
         s->last_text_h1 = height1;
         full_update = 1;
     }
+    s->pic_x = x1;
+    s->pic_y = y1;
+    s->pic_w = width1;
+    s->pic_h = height1;
     if (preset != s->last_preset) {
         s->last_preset = preset;
         full_update = 1;
@@ -1292,6 +1298,12 @@ static void vga_graphic_refresh(VGAState *s,
     /* Every pixel of the picture is drawn each time, so all a clear is
        needed for is what lay outside the picture when it changes size, and
        so place.  Clearing only then keeps the flicker away (43b4b85). */
+#if !defined(SCALE_3_2) && !defined(SCALE_2_1) && !defined(SWAPXY)
+    s->pic_x = (wx - w) / 2;
+    s->pic_y = (hx - h) / 2;
+    s->pic_w = w;
+    s->pic_h = h;
+#endif
     if (w != s->last_gw || h != s->last_gh) {
         if (s->last_gw != -1)
             vga_clear_screen(s);
@@ -1679,6 +1691,16 @@ int vga_step(VGAState *s)
         }
     }
     return ret;
+}
+
+/* where the picture was last drawn in the frame buffer (all of it at first, and with SCALE_3_2, SCALE_2_1,
+   SWAPXY): what a host shows, not the border around it */
+void vga_picture(VGAState *s, int *x, int *y, int *w, int *h)
+{
+    *x = s->pic_x;
+    *y = s->pic_y;
+    *w = s->pic_w;
+    *h = s->pic_h;
 }
 
 void vga_refresh(VGAState *s,
@@ -2549,6 +2571,9 @@ VGAState *vga_init(char *vga_ram, int vga_ram_size,
     s->retrace_phase = 0;
     fb_dev->width = width;
     fb_dev->height = height;
+    s->pic_x = s->pic_y = 0;
+    s->pic_w = width;
+    s->pic_h = height;
 #ifdef SWAPXY
     fb_dev->stride = height * (BPP / 8);
 #else

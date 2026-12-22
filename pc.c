@@ -135,7 +135,9 @@ static void cpu_enable_fpu(CPUABS *cpu)
 #ifndef MIXER_BUF_LEN
 #define MIXER_BUF_LEN 128
 #endif
-#define PC_STEP_COUNT 512
+#ifndef PC_STEP_COUNT
+#define PC_STEP_COUNT 512   /* instructions between the devices' steps */
+#endif
 void pcmalloc_init(void *ptr, long len);
 #else
 #define MIXER_BUF_LEN 2048
@@ -403,6 +405,7 @@ static void pc_io_write(void *o, int addr, u8 val)
 	case 0x3d4: case 0x3d5: case 0x3d6: case 0x3d7:
 	case 0x3d8: case 0x3d9: case 0x3da: case 0x3db:
 	case 0x3dc: case 0x3dd: case 0x3de: case 0x3df:
+		pc->vga_dirty = 1;
 		vga_ioport_write(pc->vga, addr, val);
 		return;
 	case 0x402:
@@ -521,10 +524,12 @@ static void pc_io_write16(void *o, int addr, u16 val)
 	case 0x3d4: case 0x3d5: case 0x3d6: case 0x3d7:
 	case 0x3d8: case 0x3d9: case 0x3da: case 0x3db:
 	case 0x3dc: case 0x3dd: case 0x3de:
+		pc->vga_dirty = 1;
 		vga_ioport_write(pc->vga, addr, val & 0xff);
 		vga_ioport_write(pc->vga, addr + 1, (val >> 8) & 0xff);
 		return;
 	case 0x1ce: case 0x1cf:
+		pc->vga_dirty = 1;
 		vbe_write(pc->vga, addr - 0x1ce, val);
 		return;
 	case 0xcfc: case 0xcfe:
@@ -590,6 +595,7 @@ void pc_vga_step(void *o)
 			    pc->full_update != 0);
 		if (pc->full_update == 2)
 			pc->full_update = 0;
+	pc->vga_dirty = 1;
 	}
 }
 
@@ -623,6 +629,9 @@ static void set_irq(void *o, int irq, int level)
 	return i8259_set_irq(s, irq, level);
 }
 
+#ifdef USE_FAST
+void fast_lfb_map(uint32_t paddr, uint32_t size, void *host, volatile int *dirty);   /* fast/fast.h */
+#endif
 static void set_pci_vga_bar(void *opaque, int bar_num, uint32_t addr, bool enabled)
 {
 	PC *pc = opaque;
@@ -630,6 +639,10 @@ static void set_pci_vga_bar(void *opaque, int bar_num, uint32_t addr, bool enabl
 		pc->pci_vga_ram_addr = addr;
 	else
 		pc->pci_vga_ram_addr = -1;
+#ifdef USE_FAST
+	/* (the CPU's fast path takes the frame buffer as memory; a write marks the frame dirty, per frame) */
+	fast_lfb_map(addr, pc->vga_mem_size, enabled ? pc->vga_mem : NULL, &pc->vga_dirty);
+#endif
 
 	if (enabled)
 		cpu_register_mem(pc->cpu, 2, addr, pc->vga_mem_size,
@@ -656,6 +669,7 @@ static u8 iomem_read8(void *iomem, uword addr)
 static void iomem_write8(void *iomem, uword addr, u8 val)
 {
 	PC *pc = iomem;
+	pc->vga_dirty = 1;
 	uword vga_addr2 = pc->pci_vga_ram_addr;
 	if (addr >= vga_addr2) {
 		addr -= vga_addr2;
@@ -675,6 +689,7 @@ static u16 iomem_read16(void *iomem, uword addr)
 static void iomem_write16(void *iomem, uword addr, u16 val)
 {
 	PC *pc = iomem;
+	pc->vga_dirty = 1;
 	// fast path for vga ram
 	uword vga_addr2 = pc->pci_vga_ram_addr;
 	if (addr >= vga_addr2) {
@@ -695,6 +710,7 @@ static u32 iomem_read32(void *iomem, uword addr)
 static void iomem_write32(void *iomem, uword addr, u32 val)
 {
 	PC *pc = iomem;
+	pc->vga_dirty = 1;
 	// fast path for vga ram
 	uword vga_addr2 = pc->pci_vga_ram_addr;
 	if (addr >= vga_addr2) {
@@ -724,6 +740,7 @@ static void iomem_write64(void *iomem, uword addr, u64 val)
 static bool iomem_write_string(void *iomem, uword addr, uint8_t *buf, int len)
 {
 	PC *pc = iomem;
+	pc->vga_dirty = 1;
 	// fast path for vga ram
 	uword vga_addr2 = pc->pci_vga_ram_addr;
 	if (addr >= vga_addr2) {

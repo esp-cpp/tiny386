@@ -10,9 +10,10 @@
 #define PD_BEGIN do { } while (0)
 #endif
 #define PD_NEXTIP (bh + pu[1].ip)
-#define PD_NEXT do { FV_END(EIP_OF(PD_NEXTIP)); --steps; pu++; goto *pu->h; } while (0)
+#define PD_NEXT do { FV_END(EIP_OF(PD_NEXTIP)); --steps; pu++; PD_DISPATCH; } while (0)
 #define PD_JUMP(t) do { pc = (t); FV_END(EIP_OF(pc)); --steps; lk = &((struct pd_uop *) pu)->link; goto pd_go; } while (0)
-#define PD_EA(o) uword o = (*pu->b + (*pu->x << pu->scl) + pu->d) & (0xffffffffu >> pu->ams)
+#define PD_EA(o) uword o = (PD_REG(cpu, pu->b) + (PD_REG(cpu, pu->x) << PD_SCL(pu)) + pu->d) & \
+			  (0xffffffffu >> (pu->sa & PD_A16))
 	// as FPTR_IO (not RAM: to MISS, mlin and msize set)
 #define PD_PTR(p, sg, off, size, wr, MISS) do { \
 		const int _sg = (sg); \
@@ -33,9 +34,9 @@
 		uword _pp = (uword) ((p) - cpu->phys_mem), _pe = _pp + (size) - 1; \
 		if (unlikely(_pp < pd_ram && ((pd_codeln[_pp >> 12] >> ((_pp >> 7) & 31) & 1) || \
 					      ((size) > 4 && (pd_codeln[_pe >> 12] >> ((_pe >> 7) & 31) & 1))))) \
-			pd_wrote(_pp, (size) > 4 ? (size) : 4, pd_cur, pu, pd_tab[PD_leave], cpu->phys_mem); \
+			pd_wrote(_pp, (size) > 4 ? (size) : 4, pd_cur, pu, cpu->phys_mem); \
 	} while (0)
-#define PD_MEM(p, size, wr) PD_EA(_o); u8 *p; PD_PTR(p, pu->sg, _o, size, wr, pd_slow)
+#define PD_MEM(p, size, wr) PD_EA(_o); u8 *p; PD_PTR(p, PD_SG(pu), _o, size, wr, pd_slow)
 #define PD_STACK(s, d, size, wr) u8 *s; do { \
 		uword _sp = (REGi(4) + (d)) & sp_mask; \
 		if ((size) > 4 && _sp > sp_mask - ((size) - 1)) goto pd_slow;   /* slots wrapping around: tiny386 */ \
@@ -45,10 +46,10 @@
 	// ---- MOV
 #define PD_MOV(SFX, SZ, LR, SR, LM, SM) \
 pd_mov_rr##SFX: { PD_BEGIN; SR(pu->rm, LR(pu->r)); PD_NEXT; } \
-pd_mov_rm##SFX: { PD_BEGIN; PD_EA(_o); u8 *p; PD_PTR(p, pu->sg, _o, SZ, 0, pd_mmio_ld); SR(pu->r, LM(p)); PD_NEXT; } \
-pd_mov_mr##SFX: { PD_BEGIN; PD_EA(_o); mval = LR(pu->r); u8 *p; PD_PTR(p, pu->sg, _o, SZ, 1, pd_mmio_st); SM(p, mval); PD_NEXT; } \
+pd_mov_rm##SFX: { PD_BEGIN; PD_EA(_o); u8 *p; PD_PTR(p, PD_SG(pu), _o, SZ, 0, pd_mmio_ld); SR(pu->r, LM(p)); PD_NEXT; } \
+pd_mov_mr##SFX: { PD_BEGIN; PD_EA(_o); mval = LR(pu->r); u8 *p; PD_PTR(p, PD_SG(pu), _o, SZ, 1, pd_mmio_st); SM(p, mval); PD_NEXT; } \
 pd_mov_ri##SFX: { PD_BEGIN; SR(pu->rm, pu->i); PD_NEXT; } \
-pd_mov_mi##SFX: { PD_BEGIN; PD_EA(_o); mval = pu->i; u8 *p; PD_PTR(p, pu->sg, _o, SZ, 1, pd_mmio_st); SM(p, mval); PD_NEXT; }
+pd_mov_mi##SFX: { PD_BEGIN; PD_EA(_o); mval = pu->i; u8 *p; PD_PTR(p, PD_SG(pu), _o, SZ, 1, pd_mmio_st); SM(p, mval); PD_NEXT; }
 	PD_MOV(b, 1, fr8, fw8, fm8, fs8)
 	PD_MOV(w, 2, lreg16, sreg16, fm16, fs16)
 	PD_MOV(d, 4, lreg32, sreg32, fm32, fs32)
@@ -177,11 +178,11 @@ pd_cld: { PD_BEGIN; CLD() PD_NEXT; }
 pd_std: { PD_BEGIN; STD() PD_NEXT; }
 	// ---- MOVS STOS LODS without REP (MMIO: STOS and LODS)
 #define PD_STR1(A, SFX, N, LR, SR, LM, SM, LI, SI) \
-pd_lods##A##SFX: { PD_BEGIN; u8 *p; PD_PTR(p, pu->sg, LI(6), N, 0, pd_lods_io); SR(0, LM(p)); \
+pd_lods##A##SFX: { PD_BEGIN; u8 *p; PD_PTR(p, PD_SG(pu), LI(6), N, 0, pd_lods_io); SR(0, LM(p)); \
 	SI(6, LI(6) + ((cpu->flags & DF) ? -N : N)); PD_NEXT; } \
 pd_stos##A##SFX: { PD_BEGIN; mval = LR(0); u8 *p; PD_PTR(p, SEG_ES, LI(7), N, 1, pd_stos_io); SM(p, mval); \
 	SI(7, LI(7) + ((cpu->flags & DF) ? -N : N)); PD_NEXT; } \
-pd_movs##A##SFX: { PD_BEGIN; u8 *s, *d; PD_PTR(s, pu->sg, LI(6), N, 0, pd_slow); PD_PTR(d, SEG_ES, LI(7), N, 1, pd_slow); \
+pd_movs##A##SFX: { PD_BEGIN; u8 *s, *d; PD_PTR(s, PD_SG(pu), LI(6), N, 0, pd_slow); PD_PTR(d, SEG_ES, LI(7), N, 1, pd_slow); \
 	SM(d, LM(s)); const int _dir = (cpu->flags & DF) ? -N : N; SI(6, LI(6) + _dir); SI(7, LI(7) + _dir); PD_NEXT; }
 	PD_STR1(16, b, 1, fr8, fw8, fm8, fs8, lreg16, sreg16)
 	PD_STR1(16, w, 2, lreg16, sreg16, fm16, fs16, lreg16, sreg16)
@@ -189,13 +190,22 @@ pd_movs##A##SFX: { PD_BEGIN; u8 *s, *d; PD_PTR(s, pu->sg, LI(6), N, 0, pd_slow);
 	PD_STR1(32, b, 1, fr8, fw8, fm8, fs8, lreg32, sreg32)
 	PD_STR1(32, w, 2, lreg16, sreg16, fm16, fs16, lreg32, sreg32)
 	PD_STR1(32, d, 4, lreg32, sreg32, fm32, fs32, lreg32, sreg32)
+	// ---- REP STOS MOVS: fast_rep, else as pd_classic (fast_ops.h's, the block left after it)
+#define PD_REPL(n) pd_##n:
+	PD_S3(PD_REPL, rstos16) PD_S3(PD_REPL, rstos32) PD_S3(PD_REPL, rmovs16) PD_S3(PD_REPL, rmovs32) {
+#undef PD_REPL
+	PD_BEGIN;
+#ifndef FAST_VERIFY
+	if (fast_rep(cpu, pu->op, PD_SG(pu), nullsegs, pd_cur, pu)) PD_NEXT;
+#endif
+	goto pd_classic; }
 pd_stos_io: {
 	uword pa = fast_mmio_addr(cpu, mlin, msize, 1);
 	if (pa == (uword) -1) goto pd_slow;
 	FV_SKIP;
 	fast_io_write(cpu, pa, msize, mval);
 	const int _dir = (cpu->flags & DF) ? -msize : msize;
-	if (pu->h == pd_tab[PD_stos16b] || pu->h == pd_tab[PD_stos16w] || pu->h == pd_tab[PD_stos16d]) sreg16(7, lreg16(7) + _dir);
+	if (pu->op >= PD_stos16b && pu->op <= PD_stos16d) sreg16(7, lreg16(7) + _dir);
 	else sreg32(7, lreg32(7) + _dir);
 	PD_NEXT; }
 pd_lods_io: {
@@ -205,7 +215,7 @@ pd_lods_io: {
 	u32 v = fast_io_read(cpu, pa, msize);
 	if (msize == 1) fw8(0, v); else if (msize == 2) sreg16(0, v); else sreg32(0, v);
 	const int _dir = (cpu->flags & DF) ? -msize : msize;
-	if (pu->h == pd_tab[PD_lods16b] || pu->h == pd_tab[PD_lods16w] || pu->h == pd_tab[PD_lods16d]) sreg16(6, lreg16(6) + _dir);
+	if (pu->op >= PD_lods16b && pu->op <= PD_lods16d) sreg16(6, lreg16(6) + _dir);
 	else sreg32(6, lreg32(6) + _dir);
 	PD_NEXT; }
 	// ---- IN, OUT (tiny386 when IOPL forbids)
@@ -246,9 +256,9 @@ pd_pushad: { PD_BEGIN; PD_STACK(s, -32, 32, 1); uword _sp = REGi(4);
 pd_popaw: { PD_BEGIN; PD_STACK(s, 0, 16, 0); for (int i = 0; i < 8; i++) if (i != 4) sreg16(i, fm16(s + 14 - 2 * i)); SP_ADD(16); PD_NEXT; }
 pd_popad: { PD_BEGIN; PD_STACK(s, 0, 32, 0); for (int i = 0; i < 8; i++) if (i != 4) sreg32(i, fm32(s + 28 - 4 * i)); SP_ADD(32); PD_NEXT; }
 pd_pop_mw: { PD_BEGIN; uword _sp0 = REGi(4); PD_STACK(s, 0, 2, 0); u16 _v = fm16(s);   // address with SP moved on
-	SP_ADD(2); PD_EA(_o); set_sp(_sp0, sp_mask); u8 *p; PD_PTR(p, pu->sg, _o, 2, 1, pd_slow); fs16(p, _v); SP_ADD(2); PD_NEXT; }
+	SP_ADD(2); PD_EA(_o); set_sp(_sp0, sp_mask); u8 *p; PD_PTR(p, PD_SG(pu), _o, 2, 1, pd_slow); fs16(p, _v); SP_ADD(2); PD_NEXT; }
 pd_pop_md: { PD_BEGIN; uword _sp0 = REGi(4); PD_STACK(s, 0, 4, 0); u32 _v = fm32(s);
-	SP_ADD(4); PD_EA(_o); set_sp(_sp0, sp_mask); u8 *p; PD_PTR(p, pu->sg, _o, 4, 1, pd_slow); fs32(p, _v); SP_ADD(4); PD_NEXT; }
+	SP_ADD(4); PD_EA(_o); set_sp(_sp0, sp_mask); u8 *p; PD_PTR(p, PD_SG(pu), _o, 4, 1, pd_slow); fs32(p, _v); SP_ADD(4); PD_NEXT; }
 pd_cli: { PD_BEGIN; if (get_IOPL(cpu) < cpu->cpl) goto pd_slow; cpu->flags &= ~IF; PD_NEXT; }
 pd_pushfw: { PD_BEGIN; if (!V86_IOPL3) goto pd_slow; PD_STACK(s, -2, 2, 1); refresh_flags(cpu); cpu->cc.mask = 0;
 	SP_ADD(-2); fs16(s, cpu->flags); PD_NEXT; }
@@ -277,8 +287,8 @@ pd_##N##_md: { PD_BEGIN; PD_MEM(p, 4, 1); int _b = pu->r; u8 _c = pu->i; OP##d(p
 	PD_SHxD(shrd, SHRD)
 
 	// ---- jumps, calls, returns (16-bit code wraps at 64K)
-#define PD_REL16 ((const u8 *) (ipd + ((EIP_OF(PD_NEXTIP) + pu->i) & 0xffff)))
-#define PD_REL32 (PD_NEXTIP + (sword) pu->i)
+#define PD_REL16 ((const u8 *) (ipd + ((EIP_OF(PD_NEXTIP) + pu->d) & 0xffff)))
+#define PD_REL32 (PD_NEXTIP + (sword) pu->d)
 #define PD_JCC(C) \
 pd_j16_##C: { PD_BEGIN; if (fast_cond(cpu, 0x##C)) PD_JUMP(PD_REL16); PD_NEXT; } \
 pd_j32_##C: { PD_BEGIN; if (fast_cond(cpu, 0x##C)) PD_JUMP(PD_REL32); PD_NEXT; }
@@ -298,8 +308,8 @@ pd_call16: { PD_BEGIN; PD_STACK(s, -2, 2, 1); SP_ADD(-2); fs16(s, EIP_OF(PD_NEXT
 pd_call32: { PD_BEGIN; PD_STACK(s, -4, 4, 1); SP_ADD(-4); fs32(s, EIP_OF(PD_NEXTIP)); PD_JUMP(PD_REL32); }
 pd_ret16: { PD_BEGIN; PD_STACK(s, 0, 2, 0); SP_ADD(2); PD_JUMP((const u8 *) (ipd + (uword) fm16(s))); }
 pd_ret32: { PD_BEGIN; PD_STACK(s, 0, 4, 0); SP_ADD(4); PD_JUMP((const u8 *) (ipd + (uword) fm32(s))); }
-pd_reti16: { PD_BEGIN; PD_STACK(s, 0, 2, 0); SP_ADD(2 + (u16) pu->i); PD_JUMP((const u8 *) (ipd + (uword) fm16(s))); }
-pd_reti32: { PD_BEGIN; PD_STACK(s, 0, 4, 0); SP_ADD(4 + (u16) pu->i); PD_JUMP((const u8 *) (ipd + (uword) fm32(s))); }
+pd_reti16: { PD_BEGIN; PD_STACK(s, 0, 2, 0); SP_ADD(2 + (u16) pu->d); PD_JUMP((const u8 *) (ipd + (uword) fm16(s))); }
+pd_reti32: { PD_BEGIN; PD_STACK(s, 0, 4, 0); SP_ADD(4 + (u16) pu->d); PD_JUMP((const u8 *) (ipd + (uword) fm32(s))); }
 pd_jmpi_rw: { PD_BEGIN; PD_JUMP((const u8 *) (ipd + (uword) lreg16(pu->rm))); }
 pd_jmpi_rd: { PD_BEGIN; PD_JUMP((const u8 *) (ipd + (uword) lreg32(pu->rm))); }
 pd_jmpi_mw: { PD_BEGIN; PD_MEM(p, 2, 0); PD_JUMP((const u8 *) (ipd + (uword) fm16(p))); }
@@ -314,8 +324,7 @@ pd_end: { pc = bh + pu->ip; lk = &((struct pd_uop *) pu)->link; goto pd_go; }
 pd_leave: { static struct pd_block *none; none = NULL; pc = bh + pu->ip; lk = &none; goto pd_go; }   // after pd_wrote cut the block
 pd_classic:   // unknown instruction, by fast_ops.h; with steps = 0 its NEXT exits to out, which returns here
 	pc = bh + pu->ip;
-	if (pu->rm) pd_ep++;   // may write code
-	if (pu->r) DISPATCH;   // STI, MOV SS, POP SS: fast_ops.h up to its next jump
+	if (pu->r) DISPATCH;   // STI, MOV SS, POP SS: fast_ops.h up to its next jump (its stores: FAST_WROTE)
 	lk = &((struct pd_uop *) pu)->link;
 	pd_saved = steps;
 	steps = 0;
@@ -338,7 +347,6 @@ pd_jumped:   // from fast_ops.h, after a jump to pc
 	if (unlikely(--steps < 0)) goto out;
 	if (unlikely((uintptr_t) pc - (uintptr_t) win_lo >= (uintptr_t) win_end - (uintptr_t) win_lo)) goto refill;
 pd_enter:   // pc in the code window: run blocks from there
-	pd_ep++;   // fast_ops.h may have written code
 	bk = pd_get(cpu, pc, win_end, code16);
 pd_try:   // bk from pd_get: checked
 	if (unlikely(!bk || !bk->n)) DISPATCH;
@@ -362,7 +370,38 @@ pd_start:
 	pd_cur = bk;
 	bh = bk->host;
 	pu = bk->u;
-	goto *pu->h;
+#ifdef FAST_JIT
+	{   /* the recompiler's code (fast_jit.h) runs the uops it knows, maybe on into more blocks; then the
+	     * handlers run on from where it stopped, or pd_go takes the jump it left */
+		struct jit_run _r = { .bk = bk, .steps = steps, .ipd = ipd, .win_lo = win_lo,
+				      .win_len = (uintptr_t) win_end - (uintptr_t) win_lo, .nullsegs = nullsegs,
+				      .sp_mask0 = sp_mask };
+		const int _k = jit_enter(cpu, bk, &_r);
+		if (_r.bk != bk) {
+			bk = _r.bk;
+			pd_cur = bk;
+			bh = bk->host;
+		}
+		steps = _r.steps;
+		/* (the code may have gone on into another page: jit_slow_stub. Its window and ipd then: both, as the
+		 * same page may be at another linear address) */
+		win_lo = _r.win_lo;
+		win_end = _r.win_lo + _r.win_len;
+		ipd = _r.ipd;
+		if (unlikely(jit_seg_loaded)) {   /* (the code loaded a segment register) */
+			jit_seg_loaded = false;
+			nullsegs = fast_nullsegs(cpu);
+		}
+		if (_k < 0) {
+			pc = _r.pc;
+			lk = _r.lk;
+			goto pd_go;
+		}
+		steps -= _k;
+		pu = bk->u + _k;
+	}
+#endif
+	PD_DISPATCH;
 pd_slow:   // the uop's instruction to tiny386
 	ins = bh + pu->ip;
 	goto slow;
@@ -379,10 +418,17 @@ pd_x87_mem: {
 	PD_EA(off);
 	bool store = pu->r != 0;
 	/* Keep stores spanning two code-tracking lines on the reference path. */
-	if (store && ((cpu->seg[pu->sg].base + off) & 127) > 120) goto pd_slow;
+	if (store && ((cpu->seg[PD_SG(pu)].base + off) & 127) > 120) goto pd_slow;
 	u8 *p;
-	PD_PTR(p, pu->sg, off, 8, store, pd_slow);
+	PD_PTR(p, PD_SG(pu), off, 8, store, pd_slow);
 	fpu_move_real64(cpu->fpu, pu->r, p);
+	PD_NEXT;
+}
+
+pd_x87_memg: {   /* D8-DF with memory but DD /0 /2 /3 (fpu_exec2: tiny386's accesses, its faults) */
+	if (unlikely(!cpu->fpu || (cpu->cr0 & 0xc))) goto pd_slow;
+	PD_EA(off);
+	if (unlikely(!fpu_exec2(cpu->fpu, cpu, pu->rm, pu->i, pu->r, PD_SG(pu), off))) goto pd_x87_fault;
 	PD_NEXT;
 }
 

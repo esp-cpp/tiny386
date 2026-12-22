@@ -1,0 +1,13 @@
+*.bin
+*.elf
+*.raw
+bench-jit.elf
+bench.elf
+fail-*/
+obj-*/
+obj/
+w2/
+work/
+work-*/
+w[0-9]*/
+bench-*.elf

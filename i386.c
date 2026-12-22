@@ -37,6 +37,7 @@ struct CPUI386 {
 		u16 r16;
 		u8 r8[2];
 	} gprx[8];
+	u32 gprx_zero;   /* (always 0: fast_pd.h's memory operands with no base or index register read it) */
 #else
 	uword gpr[8];
 #endif
@@ -73,12 +74,12 @@ struct CPUI386 {
 	} ifetch;
 
 	struct {
-		int op;
+		u16 op;          /* (op, mask: one word, for a front end storing both at once) */
+		u16 mask;
 		uword dst;
 		uword dst2;
 		uword src1;
 		uword src2;
-		uword mask;
 	} cc;
 
 	struct {
@@ -592,6 +593,7 @@ static bool IRAM_ATTR tlb_refill(CPUI386 *cpu, struct tlb_entry *ent, uword lpgn
 	if (!(pde & 1))
 		return false;
 	mem[base_addr + i * 4] |= 1 << 5; // accessed
+	I386_RAM_WRITTEN(base_addr + i * 4, 1);
 
 	uword base_addr2 = pde & ~0xfff;
 	uword pte = pload32(cpu, base_addr2 + j * 4);
@@ -599,6 +601,7 @@ static bool IRAM_ATTR tlb_refill(CPUI386 *cpu, struct tlb_entry *ent, uword lpgn
 		return false;
 
 	mem[base_addr2 + j * 4] |= 1 << 5; // accessed
+	I386_RAM_WRITTEN(base_addr2 + j * 4, 1);
 //	mem[base_addr2 + j * 4] |= 1 << 6; // dirty
 
 	ent->lpgno = lpgno;
@@ -638,6 +641,7 @@ static bool IRAM_ATTR translate_lpgno(CPUI386 *cpu, int rwm, uword lpgno, uword 
 	*paddr = ent->xaddr ^ laddr;
 	if (rwm & 2) {
 		*(ent->ppte) |= 1 << 6; // dirty
+		I386_RAM_WRITTEN(ent->ppte - (u8 *) cpu->phys_mem, 1);
 //		pstore8(cpu, ent->ppte,
 //			pload8(cpu, ent->ppte) | (1 << 6)); // dirty
 	}
@@ -806,6 +810,11 @@ static u32 IRAM_ATTR load32(CPUI386 *cpu, OptAddr *res)
 	assert(false);
 }
 
+/* RAM written (physical address, bytes): for a front end keeping copies of code (fast/fast_pd.h) */
+#ifndef I386_RAM_WRITTEN
+#define I386_RAM_WRITTEN(addr, n) do { } while (0)
+#endif
+
 static void IRAM_ATTR store8(CPUI386 *cpu, OptAddr *res, u8 val)
 {
 	uword addr = res->addr1;
@@ -817,6 +826,7 @@ static void IRAM_ATTR store8(CPUI386 *cpu, OptAddr *res, u8 val)
 		return;
 	}
 	pstore8(cpu, addr, val);
+	I386_RAM_WRITTEN(addr, 1);
 }
 
 static void IRAM_ATTR store16(CPUI386 *cpu, OptAddr *res, u16 val)
@@ -833,7 +843,9 @@ static void IRAM_ATTR store16(CPUI386 *cpu, OptAddr *res, u16 val)
 	} else {
 		pstore8(cpu, res->addr1, val);
 		pstore8(cpu, res->addr2, val >> 8);
+		I386_RAM_WRITTEN(res->addr2, 2);
 	}
+	I386_RAM_WRITTEN(res->addr1, 2);
 }
 
 static void IRAM_ATTR store32(CPUI386 *cpu, OptAddr *res, u32 val)
@@ -845,9 +857,11 @@ static void IRAM_ATTR store32(CPUI386 *cpu, OptAddr *res, u32 val)
 	if (unlikely(res->addr1 > cpu->phys_mem_last)) {
 		return;
 	}
+	I386_RAM_WRITTEN(res->addr1, 4);
 	if (likely(res->res == ADDR_OK1)) {
 		pstore32(cpu, res->addr1, val);
 	} else {
+		I386_RAM_WRITTEN(res->addr2, 4);
 		switch(res->addr1 & 0xf) {
 		case 0xf:
 			pstore8(cpu, res->addr1, val);
@@ -2891,6 +2905,7 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 				cpu->cb.io, lreg16(2), \
 				cpu->phys_mem + memld.addr1, dir, count); \
 			if (count1 > 0) { \
+				I386_RAM_WRITTEN(memld.addr1, count1 * (BIT / 8)); \
 				count = count1; \
 				sreg ## ABIT(7, lreg ## ABIT(7) + count * dir); \
 				sreg ## ABIT(1, cx - count); \

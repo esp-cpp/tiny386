@@ -31,7 +31,8 @@ struct ftlb_entry {
 	uword rtag, wtag;   /* the page mapped for reads / for writes, or -1 */
 	uintptr_t delta;    /* host address = linear address + delta */
 #if UINTPTR_MAX == 0xffffffff
-	uword pad;          /* 16 bytes: index by shift */
+	uword jtag;         /* (16 bytes: index by shift) the recompiler's stores: wtag while the page has no
+			       blocks' code (fast_jit.h), or -1 */
 #endif
 };
 /* user pages and supervisor pages differ under paging: one TLB for CPL 3, one for CPL 0-2 */
@@ -53,7 +54,7 @@ static void ftlb_flush(CPUI386 *cpu)
 {
 	for (int k = 0; k < 2; k++)
 		for (int i = 0; i < FTLB_N; i++)
-			ftlb_both[k][i].rtag = ftlb_both[k][i].wtag = -1;
+			ftlb_both[k][i].rtag = ftlb_both[k][i].wtag = ftlb_both[k][i].jtag = -1;
 	ftlb_cr0 = cpu->cr0 & FTLB_CR0;
 	ftlb_cr3 = cpu->cr3;
 	ftlb_gen = tlb_gen;
@@ -61,6 +62,22 @@ static void ftlb_flush(CPUI386 *cpu)
 	ftlb_mem = cpu->phys_mem;
 	ftlb = ftlb_for(cpu);
 }
+
+/* The VGA's linear frame buffer is plain memory (the platform's: fast_lfb_map): its pages go in the TLB as
+ * RAM's do, not through the MMIO callbacks. Its writes then aren't seen one by one: a write after
+ * fast_lfb_rearm() (the TLB then empty) sets *dirty, and the platform rearms after each frame it draws. */
+static uword fast_lfb_paddr = -1, fast_lfb_size;
+static u8 *fast_lfb_host;
+static volatile int *fast_lfb_dirty;
+void fast_lfb_map(uint32_t paddr, uint32_t size, void *host, volatile int *dirty)
+{
+	fast_lfb_paddr = host ? paddr : (uword) -1;
+	fast_lfb_size = host ? size : 0;
+	fast_lfb_host = host;
+	fast_lfb_dirty = dirty;
+	ftlb_cr0 = -1;   /* (its pages as MMIO in no entry: they weren't in any) */
+}
+void fast_lfb_rearm(void) { ftlb_cr0 = -1; }   /* (another thread's: fast_exec flushes at its next start) */
 
 /* flushed with tiny386's TLB (tlb_gen), when paging or CR3 changes, or for another CPU (cpui386_step) */
 static inline void ftlb_check(CPUI386 *cpu)
@@ -87,11 +104,23 @@ static noinline u8 *ftlb_miss(CPUI386 *cpu, uword lin, int size, int write)
 	} else {
 		paddr = pg << 12;
 	}
+	if (paddr - fast_lfb_paddr < fast_lfb_size) {   /* the frame buffer: never code (jtag) */
+		uintptr_t delta = (uintptr_t) fast_lfb_host + (paddr - fast_lfb_paddr) - (pg << 12);
+		if (e->delta != delta || e->rtag != pg)
+			e->wtag = e->jtag = -1;
+		e->delta = delta;
+		e->rtag = pg;
+		if (write) {
+			e->wtag = e->jtag = pg;
+			*fast_lfb_dirty = 1;
+		}
+		return (u8 *) (uintptr_t) (lin + delta);
+	}
 	if (in_iomem(paddr) || paddr >= FAST_RAM_SIZE(cpu))
 		return NULL;
 	uintptr_t delta = (uintptr_t) cpu->phys_mem + paddr - (pg << 12);
 	if (e->delta != delta || e->rtag != pg)
-		e->wtag = -1;
+		e->wtag = e->jtag = -1;
 	e->delta = delta;
 	e->rtag = pg;
 	if (write)
@@ -340,6 +369,9 @@ static noinline bool fast_window(CPUI386 *cpu, uword eip, struct fast_win *w)
 
 #ifdef FAST_PD
 #include "fast_pd.h"
+#ifdef FAST_JIT
+#include "fast_jit.h"
+#endif
 #endif
 
 /*
@@ -373,6 +405,7 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 #define PD_LABEL(n) [PD_##n] = &&pd_##n,
 	static const void *const pd_tab[PD_N] = { PD_LIST(PD_LABEL) };
 #undef PD_LABEL
+#define PD_DISPATCH goto *pd_tab[pu->op]   /* (the uop's handler) */
 #endif
 
 	/* virtual-8086 mode runs as real mode, but traps (INT, IRET, I/O, IF with IOPL < 3) go to tiny386 */
@@ -412,12 +445,12 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 	const u8 *bh = NULL;
 	bool pd_call = false;         /* in pd_classic: one instruction by the handlers below, pd_saved steps left */
 	int pd_saved = 0;
-	pd_h = pd_tab;
 	/* a block checks the steps left at its end: up to PD_MAX - 1 instructions more than asked (cpu->cycle counts
 	 * them), so blocks only for more steps than that; fewer (single steps) are exact. (Stopping exactly costs 13%
 	 * on an ESP32-P4: slices then end inside blocks, and the next one starts new blocks there.) */
 	const bool pd_on = stepcount > PD_MAX && pd_init(cpu);
-	pd_ep++;                      /* devices may have written code since */
+	/* (RAM written outside the uops since: tiny386, devices, fast_ops.h below, marked the blocks whose code
+	 * it wrote: fast_ram_written) */
 #define PD_UNCALL do { if (pd_call) { pd_call = false; steps += pd_saved; } } while (0)
 #define PD_GO_ON (!cpu->halt && (cpu->flags & VM) == vm0 && !(cpu->intr && (cpu->flags & IF)))
 #define PD_ENTER do { if (pd_on) goto pd_enter; } while (0)
@@ -449,6 +482,12 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 #define JUMP_ABS(neweip) do { pc = (const u8 *) (ipd + (uword) (neweip)); PD_JUMPED; JUMP_BELOW; } while (0)
 	/* host address of a memory operand, or the instruction goes to tiny386. The tag is compared with the
 	 * page of the last byte, so an access across pages misses (and ftlb_miss refuses it). */
+	/* a store here (fast_ops.h) to RAM at host p: lines with blocks' code have them all compared again */
+#ifdef FAST_PD
+#define FAST_WROTE(p, n) fast_ram_written((uword) ((const u8 *) (p) - cpu->phys_mem), (n))
+#else
+#define FAST_WROTE(p, n) do { } while (0)
+#endif
 #define FPTR(p, sg, off, size, wr) do { \
 		if (unlikely(nullsegs) && (nullsegs & (1 << (sg)))) goto slow; \
 		uword _lin = cpu->seg[sg].base + (off); \
@@ -458,6 +497,7 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 			p = (u8 *) (uintptr_t) (_lin + _e->delta); \
 		else if (!(p = ftlb_miss(cpu, _lin, (size), (wr)))) \
 			goto slow; \
+		if (wr) FAST_WROTE(p, size); \
 	} while (0)
 	/* as FPTR, but an access that isn't to RAM goes to LABEL (mlin, msize set) to try MMIO */
 #define FPTR_IO(p, sg, off, size, wr, LABEL) do { \
@@ -472,6 +512,7 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 			msize = (size); \
 			goto LABEL; \
 		} \
+		if (wr) FAST_WROTE(p, size); \
 	} while (0)
 #define EA_OFF(off, m) \
 	seg = SEG_OVERRIDE; \
@@ -602,7 +643,7 @@ out:	/* steps done; pc: the next instruction */
 		if (PD_GO_ON) {
 			if (pc == bh + pu[1].ip) {
 				pu++;
-				goto *pu->h;
+				PD_DISPATCH;
 			}
 			goto pd_go;
 		}
@@ -675,7 +716,19 @@ slow_eip:
 void cpui386_reset(CPUI386 *cpu)
 {
 	ftlb_cr0 = -1;
+#ifdef FAST_PD
+	pd_ep++;   /* (the ROMs loaded again) */
+#endif
 	tiny386_reset(cpu);
+}
+
+void cpui386_reset_pm(CPUI386 *cpu, uint32_t start_addr)
+{
+	ftlb_cr0 = -1;
+#ifdef FAST_PD
+	pd_ep++;
+#endif
+	tiny386_reset_pm(cpu, start_addr);
 }
 
 /* tiny386's cpui386_step, with fast_exec for cpu_exec1 */

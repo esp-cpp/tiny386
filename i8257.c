@@ -445,6 +445,10 @@ int i8257_dma_write_memory(IsaDma *obj, int nchan, void *buf, int pos,
     }
 
     uint8_t *p = buf;
+    /* (a CPU front end keeping copies of code: the RAM written) */
+    extern void cpu_ram_written(uint32_t addr, uint32_t n) __attribute__((weak));
+    if (cpu_ram_written && len > 0)
+        cpu_ram_written((r->mode & 0x20) ? addr - pos - (len - 1) : addr + pos, len);
     if (r->mode & 0x20) {
         /* decrement mode: byte i goes to addr - pos - i (see the read) */
         for (int i = 0; i < len; i++) {
