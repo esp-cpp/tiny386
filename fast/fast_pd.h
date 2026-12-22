@@ -123,6 +123,7 @@ static struct pd_block *pd_cur;    /* the block running (a global: no register f
 #define PD_S3(X, n) X(n##b) X(n##w) X(n##d)
 #define PD_F5(X, n) PD_S3(X, n##_rr) PD_S3(X, n##_rm) PD_S3(X, n##_mr) PD_S3(X, n##_ri) PD_S3(X, n##_mi)
 #define PD_SH(X, n) PD_S3(X, n##_ri) PD_S3(X, n##_rc) PD_S3(X, n##_mi) PD_S3(X, n##_mc)
+#define PD_BT(X, n) X(n##_rrw) X(n##_rrd) X(n##_mrw) X(n##_mrd) X(n##_riw) X(n##_rid) X(n##_miw) X(n##_mid)
 #define PD_J16(X, p) X(p##0) X(p##1) X(p##2) X(p##3) X(p##4) X(p##5) X(p##6) X(p##7) \
 	X(p##8) X(p##9) X(p##a) X(p##b) X(p##c) X(p##d) X(p##e) X(p##f)
 #ifdef PD_X87_ENABLED
@@ -151,10 +152,11 @@ static struct pd_block *pd_cur;    /* the block running (a global: no register f
 	PD_S3(X, in_i) PD_S3(X, in_dx) PD_S3(X, out_i) PD_S3(X, out_dx) \
 	X(push_sw) X(push_sd) X(pop_sw) X(pop_sd) X(mov_sr) X(mov_sm) X(mov_rs) X(mov_ms) \
 	X(lesw) X(lesd) X(enterw) X(enterd) X(pushaw) X(pushad) X(popaw) X(popad) X(pop_mw) X(pop_md) \
-	X(cli) X(pushfw) X(pushfd) \
+	X(cli) X(pushfw) X(pushfd) X(sti) X(popfw) X(popfd) \
 	X(imul2_rw) X(imul2_rd) X(imul2_mw) X(imul2_md) X(imul3_rw) X(imul3_rd) X(imul3_mw) X(imul3_md) \
 	X(shld_rw) X(shld_rd) X(shld_mw) X(shld_md) X(shrd_rw) X(shrd_rd) X(shrd_mw) X(shrd_md) \
 	X(cbw) X(cwde) X(cwd) X(cdq) \
+	PD_BT(X, bt) PD_BT(X, bts) PD_BT(X, btr) PD_BT(X, btc) \
 	PD_J16(X, j16_) PD_J16(X, j32_) X(jmp16) X(jmp32) X(call16) X(call32) \
 	X(ret16) X(ret32) X(reti16) X(reti32) \
 	X(jmpi_rw) X(jmpi_rd) X(jmpi_mw) X(jmpi_md) X(calli_rw) X(calli_rd) X(calli_mw) X(calli_md) PD_X87(X)
@@ -164,10 +166,18 @@ enum { PD_LIST(PD_ENUM) PD_N };
 _Static_assert(PD_N <= 65536, "a uop's op in 16 bits");
 
 /* uops with a link slot (in i's place): those that may go on to another block */
+#ifndef PD_REP
+#define PD_REP 1   /* REP STOS, REP MOVS as uops (0: pd_classic's, fast_ops.h's: the difftests' reference for them) */
+#endif
+#ifndef PD_STI_POPF
+#define PD_STI_POPF 1   /* STI, POPF as uops (0: as PD_REP's) */
+#endif
+
 static inline bool pd_linked(unsigned op)
 {
 	return op == PD_end || op == PD_classic || (op >= PD_loop16 && op <= PD_jcxz32) ||
 	       (op >= PD_rstos16b && op <= PD_rmovs32d) ||   /* (as pd_classic when fast_rep can't) */
+	       op == PD_sti || op == PD_popfw || op == PD_popfd ||   /* (as pd_classic when an interrupt waits) */
 	       (op >= PD_j16_0 && op <= PD_calli_md);
 }
 
@@ -273,11 +283,43 @@ static inline u8 *fast_rep_ptr(CPUI386 *cpu, uword lin, int n, int wr)
 	return ftlb_miss(cpu, lin, n, wr);
 }
 
+/* elements of n bytes wholly in lin's page from lin on, in direction dir (0: lin's own straddles its end) */
+static inline uword fast_rep_fit(uword lin, int n, int dir)
+{
+	const uword o = lin & 0xfff;
+	if (o + n > 0x1000)
+		return 0;
+	return dir > 0 ? (0x1000 - o) / n : o / n + 1;
+}
+
+/* a REP's store of len bytes at host d0 (in one page): the blocks whose code is in its lines marked, cur's own
+ * leaving it after u (pd_wrote); false (nothing marked or stored) if the lines have code and cur is NULL */
+static inline bool fast_rep_mark(CPUI386 *cpu, const u8 *d0, uword len, struct pd_block *cur, const struct pd_uop *u)
+{
+	const uword a = (uword) (d0 - cpu->phys_mem);
+	if (a >= pd_ram)
+		return true;
+	/* (the part is in one page: its lines with code are bits of one word) */
+	const unsigned l0 = (a >> 7) & 31, l1 = ((a + len - 1) >> 7) & 31;
+	const u32 lines = pd_codeln[a >> 12] >> l0 & (u32) (((uint64_t) 2 << (l1 - l0)) - 1);
+	if (!lines)
+		return true;
+	if (!cur)
+		return false;
+	for (unsigned l = l0; l <= l1; l++)
+		if (lines >> (l - l0) & 1) {
+			const uword b0 = (a & ~0xfffu) + (l << 7), e0 = b0 + 128;
+			const uword wlo = b0 > a ? b0 : a, whi = e0 < a + len ? e0 : a + len;
+			pd_wrote(wlo, whi - wlo, cur, u, pd_phys);
+		}
+	return true;
+}
+
 /* REP STOS, REP MOVS (op PD_rstos16b ... PD_rmovs32d; sg MOVS's source) in RAM, as fast_ops.h's: a page's part
- * at a time. 1: done; 0: not all (a null segment, a page not in the TLB or not RAM, misaligned elements, a
- * 16-bit offset wrapping; and for the recompiler, cur NULL, a line with blocks' code), the registers as far as
- * it got: fast_ops.h's then (the uop as pd_classic), which takes any of those. A uop's store to a line with
- * blocks' code marks them, cur's own leaving it after u (pd_wrote). */
+ * at a time, and an element across two pages (misaligned) byte by byte. 1: done; 0: not all (a null segment, a
+ * page not in the TLB or not RAM, a 16-bit offset wrapping; and for the recompiler, cur NULL, a line with blocks'
+ * code), the registers as far as it got: fast_ops.h's then (the uop as pd_classic), which takes any of those. A
+ * uop's store to a line with blocks' code marks them, cur's own leaving it after u (pd_wrote). */
 static int fast_rep(CPUI386 *cpu, int op, int sg, unsigned nullsegs, struct pd_block *cur, const struct pd_uop *u)
 {
 	const int k = op - PD_rstos16b, movs = k >= 6, a16 = k % 6 < 3, n = 1 << (k % 3);
@@ -292,62 +334,70 @@ static int fast_rep(CPUI386 *cpu, int op, int sg, unsigned nullsegs, struct pd_b
 			return 1;
 		const uword si = cpu->gprx[6].r32 & amask, di = cpu->gprx[7].r32 & amask;
 		const uword ld = cpu->seg[SEG_ES].base + di, ls = movs ? cpu->seg[sg].base + si : 0;
-		if ((ld | ls) & (n - 1))
-			return 0;
 		/* elements in both pages from there, in the direction */
-		uword cnt = cx, c = dir > 0 ? (0x1000 - (ld & 0xfff)) / n : (ld & 0xfff) / n + 1;
+		uword cnt = cx, c = fast_rep_fit(ld, n, dir);
 		if (c < cnt) cnt = c;
 		if (movs) {
-			c = dir > 0 ? (0x1000 - (ls & 0xfff)) / n : (ls & 0xfff) / n + 1;
+			c = fast_rep_fit(ls, n, dir);
 			if (c < cnt) cnt = c;
 		}
-		const uword hi = movs && si > di ? si : di, lo = movs && si < di ? si : di;
-		if (a16 && (dir > 0 ? hi + cnt * n > 0x10000 : lo < (cnt - 1) * n))
-			return 0;
-		u8 *const s = movs ? fast_rep_ptr(cpu, ls, n, 0) : NULL;
-		if (movs && !s)
-			return 0;
-		u8 *const d = fast_rep_ptr(cpu, ld, n, 1);
-		if (!d)
-			return 0;
-		const uword len = cnt * n;
-		u8 *const d0 = dir > 0 ? d : d - (len - n);
-		const uword a = (uword) (d0 - cpu->phys_mem);
-		if (a < pd_ram) {   /* (the part is in one page: its lines with code are bits of one word) */
-			const unsigned l0 = (a >> 7) & 31, l1 = ((a + len - 1) >> 7) & 31;
-			const u32 lines = pd_codeln[a >> 12] >> l0 & (u32) (((uint64_t) 2 << (l1 - l0)) - 1);
-			if (lines) {
-				if (!cur)
-					return 0;
-				for (unsigned l = l0; l <= l1; l++)
-					if (lines >> (l - l0) & 1) {
-						const uword b0 = (a & ~0xfffu) + (l << 7), e0 = b0 + 128;
-						const uword wlo = b0 > a ? b0 : a, whi = e0 < a + len ? e0 : a + len;
-						pd_wrote(wlo, whi - wlo, cur, u, pd_phys);
-					}
-			}
-		}
-		if (movs) {
-			const u8 *const s0 = dir > 0 ? s : s - (len - n);
-			if (dir > 0 && (d0 + len <= s0 || d0 >= s0 + len)) {
-				FMEMCPY(d0, s0, len);
-			} else {
-				const u8 *p = s;
-				u8 *q = d;
-				for (uword i = 0; i < cnt; i++, p += dir, q += dir) {
-					if (n == 1) *q = *p;
-					else if (n == 2) *(u16a *) q = *(const u16a *) p;
-					else *(u32a *) q = *(const u32a *) p;
+		if (!cnt) {   /* the next element is in two pages: byte by byte, all of it read first */
+			if (a16 && (di > 0x10000 - n || (movs && si > 0x10000 - n)))
+				return 0;
+			u8 b[4];
+			for (int i = 0; i < n; i++) {
+				if (movs) {
+					const u8 *const p = fast_rep_ptr(cpu, ls + i, 1, 0);
+					if (!p)
+						return 0;
+					b[i] = *p;
+				} else {
+					b[i] = (u8) (v >> (8 * i));
 				}
 			}
-		} else if (n == 1 && dir > 0) {
-			FMEMSET(d0, v, len);
+			for (int i = 0; i < n; i++) {
+				u8 *const q = fast_rep_ptr(cpu, ld + i, 1, 1);
+				if (!q || !fast_rep_mark(cpu, q, 1, cur, u))
+					return 0;   /* (the bytes before it again, the same, by the handler) */
+				*q = b[i];
+			}
+			cnt = 1;
 		} else {
-			u8 *q = d;
-			for (uword i = 0; i < cnt; i++, q += dir) {
-				if (n == 1) *q = v;
-				else if (n == 2) *(u16a *) q = v;
-				else *(u32a *) q = v;
+			const uword hi = movs && si > di ? si : di, lo = movs && si < di ? si : di;
+			if (a16 && (dir > 0 ? hi + cnt * n > 0x10000 : lo < (cnt - 1) * n))
+				return 0;
+			u8 *const s = movs ? fast_rep_ptr(cpu, ls, n, 0) : NULL;
+			if (movs && !s)
+				return 0;
+			u8 *const d = fast_rep_ptr(cpu, ld, n, 1);
+			if (!d)
+				return 0;
+			const uword len = cnt * n;
+			u8 *const d0 = dir > 0 ? d : d - (len - n);
+			if (!fast_rep_mark(cpu, d0, len, cur, u))
+				return 0;
+			if (movs) {
+				const u8 *const s0 = dir > 0 ? s : s - (len - n);
+				if (dir > 0 && (d0 + len <= s0 || d0 >= s0 + len)) {
+					FMEMCPY(d0, s0, len);
+				} else {
+					const u8 *p = s;
+					u8 *q = d;
+					for (uword i = 0; i < cnt; i++, p += dir, q += dir) {
+						if (n == 1) *q = *p;
+						else if (n == 2) *(u16a *) q = *(const u16a *) p;
+						else *(u32a *) q = *(const u32a *) p;
+					}
+				}
+			} else if (n == 1 && dir > 0) {
+				FMEMSET(d0, v, len);
+			} else {
+				u8 *q = d;
+				for (uword i = 0; i < cnt; i++, q += dir) {
+					if (n == 1) *q = v;
+					else if (n == 2) *(u16a *) q = v;
+					else *(u32a *) q = v;
+				}
 			}
 		}
 		const uword step = (uword) ((sword) dir * (sword) cnt);
@@ -361,6 +411,18 @@ static int fast_rep(CPUI386 *cpu, int op, int sg, unsigned nullsegs, struct pd_b
 			cpu->gprx[1].r32 = cx - cnt;
 		}
 	}
+}
+
+/* the flags POPF (n: 2, 4) of v makes, as fast_ops.h's (V86_IOPL3 checked first) */
+static inline uword fast_popf(CPUI386 *cpu, u32 v, int n)
+{
+	uword mask = VM;
+	if (cpu->cr0 & 1) {
+		if (cpu->cpl > 0) mask |= IOPL;
+		if (get_IOPL(cpu) < cpu->cpl) mask |= IF;
+	}
+	const uword f = n == 2 ? (cpu->flags & (0xffff0000 | mask)) | ((v & 0xffff) & ~mask) : (cpu->flags & mask) | (v & ~mask);
+	return (f & cpu->flags_mask) | 0x2;
 }
 
 static inline unsigned pd_hash_of(const u8 *host) { return ((uintptr_t) host ^ ((uintptr_t) host >> 13)) & (PD_HASH - 1); }
@@ -437,7 +499,7 @@ static const u8 *pd_one(const u8 *p, bool code16, struct pd_uop *u, int *hi, boo
 	for (;; p++, npfx++) {
 		if (npfx > 3) return NULL;
 		switch (*p) {
-		case 0xf3: rep = true; continue;   /* (MOVS STOS only) */
+		case 0xf3: if (!PD_REP) return NULL; rep = true; continue;   /* (MOVS STOS only) */
 		case 0x66: o16 = !code16; continue;
 		case 0x67: a16 = !code16; continue;
 		case 0x26: sgo = SEG_ES; continue;
@@ -534,6 +596,18 @@ static const u8 *pd_one(const u8 *p, bool code16, struct pd_uop *u, int *hi, boo
 			*hi = k[op >= 0xbe][op & 1][!o16] + mem;
 			return p;
 		}
+		case 0xa3: case 0xab: case 0xb3: case 0xbb:   // BT BTS BTR BTC Ev,Gv
+			MODRM();
+			if (m < 0xc0) EA();
+			*hi = PD_bt_rrw + ((op >> 3) & 3) * 8 + (m < 0xc0) * 2 + !o16;
+			return p;
+		case 0xba:   // BT BTS BTR BTC Ev,Ib
+			MODRM();
+			if (u->r < 4) return NULL;
+			*hi = PD_bt_rrw + (u->r - 4) * 8 + 4 + (m < 0xc0) * 2 + !o16;
+			if (m < 0xc0) EA();
+			u->i = *p++;
+			return p;
 		case 0xa4: case 0xac:   // SHLD, SHRD Ev,Gv,Ib
 			MODRM();
 			if (m < 0xc0) EA();
@@ -653,6 +727,10 @@ static const u8 *pd_one(const u8 *p, bool code16, struct pd_uop *u, int *hi, boo
 		*hi = o16 ? PD_enterw : PD_enterd;
 		return p;
 	case 0xfa: *hi = PD_cli; return p;
+	case 0xfb: if (!PD_STI_POPF) return NULL;
+		*hi = PD_sti; u->r = 1; return p;   /* (r: pd_classic's STI, fast_ops.h's up to its next jump) */
+	case 0x9d: if (!PD_STI_POPF) return NULL;
+		*hi = o16 ? PD_popfw : PD_popfd; u->r = 0; return p;
 	case 0x9c: *hi = o16 ? PD_pushfw : PD_pushfd; return p;
 	case 0x60: *hi = o16 ? PD_pushaw : PD_pushad; return p;
 	case 0x61: *hi = o16 ? PD_popaw : PD_popad; return p;

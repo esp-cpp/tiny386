@@ -100,10 +100,24 @@ static inline void je(struct jit_buf *b, u32 ins)
 
 #define RV_R(f7, rs2, rs1, f3, rd, op) ((u32) (f7) << 25 | (u32) (rs2) << 20 | (u32) (rs1) << 15 | (u32) (f3) << 12 | \
 					 (u32) (rd) << 7 | (op))
-#define RV_I(imm, rs1, f3, rd, op) (((u32) (imm) & 0xfff) << 20 | (u32) (rs1) << 15 | (u32) (f3) << 12 | \
+/* an I or S instruction's immediate: 12 bits, signed. One that doesn't fit would be cut (ANDI x, 0xfff is
+ * ANDI x, -1): the code it's in is dropped instead (jit_imm_bad: jit_compile, jit_shared); -DJIT_CHECK_IMM (the
+ * rv32bench builds) asserts */
+static bool jit_imm_bad;
+static inline u32 rv_imm12(s32 imm)
+{
+	if (imm < -2048 || imm > 2047) {
+		jit_imm_bad = true;
+#ifdef JIT_CHECK_IMM
+		assert(!"a 12-bit immediate out of range");
+#endif
+	}
+	return (u32) imm & 0xfff;
+}
+#define RV_I(imm, rs1, f3, rd, op) (rv_imm12((s32) (imm)) << 20 | (u32) (rs1) << 15 | (u32) (f3) << 12 | \
 				    (u32) (rd) << 7 | (op))
-#define RV_S(imm, rs2, rs1, f3, op) ((((u32) (imm) >> 5) & 0x7f) << 25 | (u32) (rs2) << 20 | (u32) (rs1) << 15 | \
-				     (u32) (f3) << 12 | ((u32) (imm) & 0x1f) << 7 | (op))
+#define RV_S(imm, rs2, rs1, f3, op) (((rv_imm12((s32) (imm)) >> 5) & 0x7f) << 25 | (u32) (rs2) << 20 | \
+				     (u32) (rs1) << 15 | (u32) (f3) << 12 | (rv_imm12((s32) (imm)) & 0x1f) << 7 | (op))
 
 #define ADD(d, a, b)  je(jb, RV_R(0x00, b, a, 0, d, 0x33))
 #define SUB(d, a, b)  je(jb, RV_R(0x20, b, a, 0, d, 0x33))
@@ -481,9 +495,10 @@ static u32 *jit_slow_stub(struct jit_buf *jb, int code16, int sp16)
 	ADD(R_T2, R_T2, R_S1);                               /* t2: the TLB entry */
 	LW(R_T3, R_T2, (int) offsetof(struct ftlb_entry, rtag));
 	TO_EXEC(BNE, R_T3, R_T6);                            /* not in the TLB (for reads) */
-	ANDI(R_T6, R_T5, 0xfff);                             /* t6: the place in the page */
-	SLTIU(R_T3, R_T6, 4096 - 15);
-	TO_EXEC(BEQ, R_T3, R_ZERO);                          /* in its last 15 bytes */
+	SLLI(R_T6, R_T5, 20);
+	SRLI(R_T6, R_T6, 20);                                /* t6: the place in the page (ANDI's 0xfff is -1) */
+	jit_li(jb, R_T3, 4096 - 15);
+	TO_EXEC(BGEU, R_T6, R_T3);                           /* in its last 15 bytes */
 	LW(R_T1, R_T2, (int) offsetof(struct ftlb_entry, delta));
 	ADD(R_T4, R_T5, R_T1);                               /* t4: the host address */
 	LW(R_T1, R_S0, OFF(phys_mem));
@@ -516,14 +531,17 @@ static void jit_jump(struct jit_ctx *c, int m, struct pd_block *const *lk)
 
 /* A jump to host address t (a relative jump's, the block's end), after m uops, by the uop whose link slot is
  * lk (the flags in cc already). To a place in this block's page, not near its end, the slot's block is t's
- * (pd_go, jit_h_find only put one for the place there; for this code16), in the window (the page's, or one
- * with all of it), all its code too: what's left to check is steps, its epoch, its segments, its code. To the
+ * (pd_go, jit_h_find only put one for the place there; for this code16), in the window (the page's, or one with
+ * all of it), all its code too: what's left to check is steps, its epoch, its segments, its code. To the
  * block itself (a loop): only the steps. Else, or when they fail, the shared jump. */
 static void jit_jump_to(struct jit_ctx *c, int m, struct pd_block *const *lk, const u8 *t)
 {
 	struct jit_buf *jb = &c->b;
-	const uintptr_t pg = (uintptr_t) c->bk->host & ~(uintptr_t) 0xfff;
-	const bool near = ((uintptr_t) t & ~(uintptr_t) 0xfff) == pg && ((uintptr_t) t & 0xfff) < 0x1000 - 15 - PD_MAXB;
+	/* (the guest's pages, not the host's: its RAM needn't be 4 KB aligned in the host's, and a jump into another
+	 * page is jit_slow_stub's, which takes its window. The slot of one the code took as near, linked by
+	 * jit_slow_stub there, sent the code into the other page's block with this window) */
+	const uintptr_t ph = (uintptr_t) c->cpu->phys_mem, pg = ((uintptr_t) c->bk->host - ph) & ~(uintptr_t) 0xfff;
+	const bool near = (((uintptr_t) t - ph) & ~(uintptr_t) 0xfff) == pg && (((uintptr_t) t - ph) & 0xfff) < 0x1000 - 15 - PD_MAXB;
 	if (m) ADDI(R_S6, R_S6, -m);
 	if (!near || c->nji >= PD_MAX) {
 		jit_li(jb, R_A3, (u32) (uintptr_t) t);
@@ -979,6 +997,18 @@ static bool jit_h_div(CPUI386 *cpu, u32 v, u32 eax, u32 edx, int op)
 }
 
 /* PUSHF's flags (the lazy ones into them), 0 if virtual-8086 mode traps it (tiny386's then) */
+/* POPF of v (n: 2, 4): 1; 0 (nothing changed) for tiny386 or fast_ops.h: in virtual-8086 mode with IOPL below 3,
+ * letting an interrupt in, or TF */
+static int jit_h_popf(CPUI386 *cpu, u32 v, int n)
+{
+	if ((cpu->flags & VM) && get_IOPL(cpu) != 3) return 0;
+	const uword f = fast_popf(cpu, v, n);
+	if ((f & TF) || (cpu->intr && (f & IF))) return 0;
+	cpu->flags = f;
+	cpu->cc.mask = 0;
+	return 1;
+}
+
 static u32 jit_h_flags(CPUI386 *cpu)
 {
 	if (!((cpu->cr0 & 1) && (cpu->flags & VM)) || ((cpu->flags >> 12) & 3) == 3) {
@@ -1505,6 +1535,43 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 		}
 		return true;
 	}
+	/* BT BTS BTR BTC Ev,Gv / Ev,Ib (w d): CF the bit (out of the lazy mask, as CLC's); in memory with a
+	 * register's bit offset the word or dword it's in (the offset unsigned: of the low 16 bits for w) */
+	if (hi >= PD_bt_rrw && hi <= PD_btc_mid) {
+		const int g = hi - PD_bt_rrw, k = g >> 3, f = g & 7, sz = (f & 1) ? 4 : 2;
+		const bool mem = f & 2, im = f & 4;
+		const int v = R_A0;
+		if (mem) {
+			int off = jit_ea(c, u, R_T5);
+			if (!im) {
+				const int r = G(u->r);
+				if (sz == 2) { SLLI(R_T6, r, 16); SRLI(R_T6, R_T6, 20); SLLI(R_T6, R_T6, 1); }
+				else { SRLI(R_T6, r, 5); SLLI(R_T6, R_T6, 2); }
+				ADD(R_T5, off, R_T6);
+				off = R_T5;
+			}
+			jit_ptr(c, R_A2, PD_SG(u), off, sz, k != 0);
+			jit_ld_mem(c, v, sz, R_A2, false);
+		} else {
+			jit_ld_reg(c, v, sz, u->rm, false);
+		}
+		if (im) ADDI(R_T1, R_ZERO, (int) (u->i & (sz * 8 - 1)));
+		else ANDI(R_T1, G(u->r), sz * 8 - 1);
+		SRL(R_T2, v, R_T1);
+		ANDI(R_T2, R_T2, 1);   /* the bit */
+		if (k) {
+			ADDI(R_T3, R_ZERO, 1);
+			SLL(R_T3, R_T3, R_T1);
+			if (k == 1) OR(v, v, R_T3);
+			else if (k == 2) { XORI(R_T3, R_T3, -1); AND(v, v, R_T3); }
+			else XOR(v, v, R_T3);
+			if (mem) jit_st_mem(c, v, sz, R_A2);
+			else jit_st_reg(c, v, sz, u->rm);
+		}
+		jit_mask_clear(c, CF);
+		jit_set_flag(c, R_T2, CF);
+		return true;
+	}
 	/* REP STOS MOVS: fast_rep, the registers through gprx (its segments in jit_segs: none null); 0 (not all
 	 * done, the registers as far as it got): before the uop (the handler's then) */
 	if (hi >= PD_rstos16b && hi <= PD_rmovs32d) {
@@ -1797,6 +1864,35 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 		ANDI(R_T0, R_T0, ~IF);
 		SW(R_T0, R_S0, OFF(flags));
 		return true;
+	case PD_sti:
+		/* IF := 1 (IOPL below CPL: tiny386's #GP; an interrupt waiting: before the uop, fast_ops.h's lets it
+		 * in after the next instruction) */
+		LW(R_T0, R_S0, OFF(flags));
+		LW(R_T1, R_S0, OFF(cpl));
+		SRLI(R_T2, R_T0, 12);
+		ANDI(R_T2, R_T2, 3);
+		jit_exit_if(c, BLT, R_T2, R_T1);
+		LBU(R_T1, R_S0, OFF(intr));
+		jit_exit_if(c, BNE, R_T1, R_ZERO);
+		ORI(R_T0, R_T0, IF);
+		SW(R_T0, R_S0, OFF(flags));
+		return true;
+	case PD_popfw: case PD_popfd: {
+		/* the value popped to the helper (0: before the uop); all the flags in flags then */
+		const int sz = hi == PD_popfw ? 2 : 4;
+		jit_flush(c);
+		jit_stack(c, R_A1, 0, sz, false, R_A2);
+		jit_ld_mem(c, R_A1, sz, R_A1, false);
+		ADDI(R_A2, R_ZERO, sz);
+		jit_call(c, (const void *) jit_h_popf);
+		jit_exit_if(c, BEQ, R_A0, R_ZERO);
+		c->cc_op = -1;
+		c->cc_mask = 0;
+		c->ks = KS_NONE;
+		ADDI(R_T0, G(4), sz);
+		jit_set_sp(c, R_T0);
+		return true;
+	}
 	case PD_pushfw: case PD_pushfd: {
 		const int sz = hi == PD_pushfw ? 2 : 4;
 		jit_call(c, (const void *) jit_h_flags);
@@ -2022,7 +2118,7 @@ static bool jit_shared(void)
 		for (int s16 = 0; s16 < 2; s16++) jit_slow[k16][s16] = jit_slow_stub(jb, k16, s16);
 	for (int w = 0; w < 2; w++)
 		for (int z = 0; z < 4; z++) jit_access[w][z] = jit_access_stub(jb, w, 1 << z);
-	if (eb.full) return false;
+	if (eb.full || jit_imm_bad) return false;
 	jit_code_sync(jit_code, (eb.p - jit_code) * 4);
 	jit_first = jit_free = eb.p;
 	jit_clear = jit_code + jit_code_bytes / 4;
@@ -2078,6 +2174,7 @@ static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintpt
 		if (!jit_code || jit_code_bytes < 4 * JIT_BLOCK_MOST || !jit_shared()) { jit_failed = true; return; }
 	}
 	jit_room();
+	jit_imm_bad = false;
 	/* (c is big with the cold parts' lists; an uop only adds to them, and only between uops does jit_cold_flush
 	 * change them: so the state before an uop is the scalars before the lists, and the lists' lengths) */
 #define JIT_CTX_HEAD offsetof(struct jit_ctx, xbr)
@@ -2121,14 +2218,14 @@ static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintpt
 		if (c.nj && (!oldest || c.jbr[0].br < oldest)) oldest = c.jbr[0].br;
 		if (oldest && (uintptr_t) jb->p - (uintptr_t) oldest > 1024) jit_cold_flush(&c, !c.dead);
 	}
-	if (done < 2 || jb->full) return;   /* (too little for a call to be worth it) */
+	if (done < 2 || jb->full || jit_imm_bad) return;   /* (too little for a call to be worth it) */
 	if (!c.dead) {
 		c.k = k;
 		jit_flush(&c);
 		jit_exit_k(&c, k);
 	}
 	jit_cold_flush(&c, false);
-	if (jb->full) return;
+	if (jb->full || jit_imm_bad) return;
 	const size_t bytes = (jb->p - jit_free) * 4;
 	jit_code_sync(jit_free, bytes);
 	bk->jit[sp16] = jit_free;

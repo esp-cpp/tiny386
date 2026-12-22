@@ -84,7 +84,7 @@ def one(depth):
     sz = rnd.choice([1, 2, 4, 4, 4])
     p = size_prefix(sz)
     w = 0 if sz == 1 else 1
-    k = rnd.randrange(39)
+    k = rnd.randrange(40)
     if k == 0:   # mov r, imm
         r = reg_for(sz)
         return p + bytes([(0xb0 if sz == 1 else 0xb8) + r]) + imm(sz), 0
@@ -276,6 +276,16 @@ def one(depth):
                 pre + p + b'\x0f' + bytes([op]) + m, 0
         pre, m = mem_operand(4 + (op >> 3 & 3))
         return pre + p + b'\x0f\xba' + m + bytes([rnd.getrandbits(8)]), 0
+    if k == 39:  # POPF of the flags as they are, CF PF AF ZF SF DF OF changed (IF TF clear); STI; CLI (the PICs
+        # masked: nothing comes in)
+        if rnd.random() < 0.25:
+            return b'\xfb\xfa', 0
+        q = rnd.choice([b'', b'\x66'])
+        n = 2 if (q == b'') == W16 else 4
+        r = rnd.choice([0, 1, 2, 3, 7])   # (not ESI: memory operands mask it; not ESP EBP)
+        im = lambda v: struct.pack('<I' if n == 4 else '<H', v & (0xffffffff if n == 4 else 0xffff))
+        return (q + b'\x9c' + q + bytes([0x58 + r]) + q + b'\x81' + modrm(3, 6, r) + im(rnd.getrandbits(32) & 0xcd5) +
+                q + b'\x81' + modrm(3, 4, r) + im(~0x300) + q + bytes([0x50 + r]) + q + b'\x9d'), 0
     if k == 33:  # LODS STOS MOVS: SI and DI set into the buffer first (DF as it is); REP STOS MOVS (half of
         # them) with ECX up to 40, SI and DI then near the buffer's first page's end too (its part in each page)
         rep = rnd.random() < 0.5
@@ -398,6 +408,8 @@ def mov_mem_imm(addr, v):
 def desc(base, limit, access, flags):
     return struct.pack('<HHBBBB', limit & 0xffff, base & 0xffff, (base >> 16) & 0xff, access,
                        (flags & 0xf0) | ((limit >> 16) & 0xf), base >> 24)
+
+emit(b'\xb0\xff\xe6\x21\xe6\xa1')   # mov al, 0xff; out 0x21, al; out 0xa1, al (the PICs masked: STI lets in nothing)
 
 GDT = 0x230000
 if 'paging' in ENV:

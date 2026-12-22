@@ -309,6 +309,12 @@
    (a buffer of that many sectors, 64 KB, allocated on the first write: not for small MCUs) */
 #define WRITE_GATHER_SECTORS 128
 #endif
+#ifdef IDE_ENABLE_READ_GATHER
+/* a read command's sectors are read from the disk together, up to this many (a buffer of that many sectors,
+   32 KB, allocated on the first read), the guest taking them from there: READ SECTORS moves one at a time, and
+   an SD card takes about as long to read one sector as to read many (Windows 95 read 1 KB a millisecond) */
+#define READ_GATHER_SECTORS 64
+#endif
 
 #ifdef BUILD_ESP32
 void *pcmalloc(long size);
@@ -375,6 +381,11 @@ struct IDEState {
     uint8_t *wbuf; /* WRITE_GATHER_SECTORS, allocated on the first write */
     int wcount; /* sectors gathered in it, from wsector on */
     int64_t wsector;
+#endif
+#ifdef IDE_ENABLE_READ_GATHER
+    uint8_t *rbuf; /* READ_GATHER_SECTORS, allocated on the first read */
+    int64_t rsector; /* the sectors in it (none after a write) */
+    int rcount;
 #endif
 };
 
@@ -603,6 +614,28 @@ static void ide_sector_read(IDEState *s)
 #if defined(DEBUG_IDE)
     printf("read sector=%" PRId64 " count=%d\n", sector_num, n);
 #endif
+#ifdef IDE_ENABLE_READ_GATHER
+    if (sector_num < s->rsector || sector_num + n > s->rsector + s->rcount) {
+        /* the rest of the command's sectors (nsector: those left) */
+        int want = s->nsector ? s->nsector : 256;
+        if (want > READ_GATHER_SECTORS)
+            want = READ_GATHER_SECTORS;
+        if (!s->rbuf)
+            s->rbuf = malloc(READ_GATHER_SECTORS * 512); /* (not pcmalloc: little room there) */
+        s->rcount = 0;
+        if (s->rbuf && want >= n &&
+            s->bs->read_async(s->bs, sector_num, s->rbuf, want, NULL, NULL) == 0) {
+            s->rsector = sector_num;
+            s->rcount = want;
+        }
+    }
+    if (s->rcount) {
+        memcpy(s->io_buffer, s->rbuf + (sector_num - s->rsector) * 512, n * 512);
+        s->io_nb_sectors = n;
+        ide_sector_read_cb(s, 0);
+        return;
+    }
+#endif
     s->io_nb_sectors = n;
     ret = s->bs->read_async(s->bs, sector_num, s->io_buffer, n, 
                             ide_sector_read_cb, s);
@@ -733,6 +766,9 @@ static void ide_sector_write_cb2(void *opaque, int ret)
 static void ide_sector_write(IDEState *s)
 {
     int n;
+#ifdef IDE_ENABLE_READ_GATHER
+    s->rcount = 0; /* (what it read may change) */
+#endif
 #ifdef IDE_ENABLE_WRITE_GATHER
     s->wcount = 0; /* (what an abandoned command gathered) */
 #endif
