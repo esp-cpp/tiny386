@@ -400,9 +400,10 @@ static const u8 *fast_code_host(CPUI386 *cpu, uword lin)
 }
 
 /* An instruction in a page's last 15 bytes (fast_window's windows end before them: one there may go on into the
- * next page): with paging on, that page's last bytes and the next page's first 15 copied together, the window
- * those last bytes in the copy, so fast_ops.h's handlers run the instructions there (not tiny386's, nor blocks:
- * stitched). Windows 95 had loops whose head was there: tiny386 ran it every time round. */
+ * next page): with paging on, that page's last bytes and the next page's first 15 copied together, for
+ * fast_ops.h's handlers to run the instruction there (not tiny386's, nor blocks: stitched). The window is that
+ * one instruction: the next one there is copied again, with whatever this one stored to it. Windows 95 had loops
+ * whose head was there: tiny386 ran it every time round. */
 static u8 fast_stitch_buf[32];
 static bool fast_stitch(CPUI386 *cpu, uword eip, bool code16, struct fast_win *w)
 {
@@ -412,13 +413,22 @@ static bool fast_stitch(CPUI386 *cpu, uword eip, bool code16, struct fast_win *w
 	if (o < 4096 - 15)
 		return false;
 	const uword n = 4096 - o;
-	const u8 *const a = fast_code_host(cpu, lin), *const b = a ? fast_code_host(cpu, lin + n) : NULL;
-	if (!b)
+	const u8 *const a = fast_code_host(cpu, lin);
+	if (!a)
 		return false;
+	/* (a next page that isn't there is no fault yet: the instruction may end before it) */
+	const uword cr2 = cpu->cr2, excno = cpu->excno, excerr = cpu->excerr;
+	const u8 *const b = fast_code_host(cpu, lin + n);
+	if (!b) {
+		cpu->cr2 = cr2;
+		cpu->excno = excno;
+		cpu->excerr = excerr;
+		return false;
+	}
 	memcpy(fast_stitch_buf, a, n);
 	memcpy(fast_stitch_buf + n, b, 15);
 	w->pc = w->lo = fast_stitch_buf;
-	w->len = n;
+	w->len = 1;
 	w->ipd = (uintptr_t) fast_stitch_buf - eip;
 	return true;
 }

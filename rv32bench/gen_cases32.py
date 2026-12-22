@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""gen_cases32.py <case> <out.bin>: small x86 programs for cases gen_rand32.py doesn't make (run as its programs are).
+Each stores its result and halts; run.sh's EXTRA=DUMP=<address> prints it:
+  smc    an instruction in a page's last 15 bytes changed by the one before it:   DUMP=2228224  0001e814
+  cr2    code there, the next page not present (never touched): CR2 as it was:    DUMP=2228224  12345678
+  repio  an overlapping REP MOVSD's element half in RAM, half not (the half):     DUMP=753664   00009090
+  sti    STI last in its block, then HLT, one-shot interrupts (a lost one hangs): DUMP=2228224  0000600d
+"""
+import struct, sys
+BASE, RES = 0x100000, 0x220000
+test, out = sys.argv[1], sys.argv[2]
+img = bytearray(b'\xf4' * 0x8000)
+pos = BASE
+I = lambda v: struct.pack('<I', v & 0xffffffff)
+def at(a):
+    global pos; pos = a
+def e(b):
+    global pos; b = bytes(b); img[pos - BASE:pos - BASE + len(b)] = b; pos += len(b)
+def jmp(t): e(b'\xe9' + I(t - (pos + 5)))
+def call(t): e(b'\xe8' + I(t - (pos + 5)))
+def jcc(cc, t): e(bytes([0x0f, 0x80 + cc]) + I(t - (pos + 6)))
+def mov(r, v): e(bytes([0xb8 + r]) + I(v))
+def st(a, v): e(b'\xc7\x05' + I(a) + I(v))
+def outb(p, v): e(bytes([0xb0, v, 0xe6, p]))
+EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI = range(8)
+def done(regs):
+    for k, r in enumerate(regs):
+        e(bytes([0x89, 0x05 | r << 3]) + I(RES + 4 * k))
+    e(b'\xfa\xf4\xeb\xfd')
+def paging(absent=(), at_=()):
+    mov(EDI, 0x301000); mov(EAX, 3); mov(ECX, 4096)
+    e(b'\x89\x07\x05\x00\x10\x00\x00\x83\xc7\x04\xe2\xf4')
+    for i in range(4): st(0x300000 + 4 * i, 0x301003 + 0x1000 * i)
+    for a in absent: st(0x301000 + 4 * (a >> 12), 0)
+    for a, p in at_: st(0x301000 + 4 * (a >> 12), p | 3)
+    mov(EAX, 0x300000); e(b'\x0f\x22\xd8\x0f\x20\xc0\x0d\x00\x00\x00\x80\x0f\x22\xc0\xeb\x00')
+mov(ESP, 0x80000)
+outb(0x21, 0xff); outb(0xa1, 0xff)
+st(RES, 0xdead); st(RES + 4, 0)
+if test == 'smc':          # EDX = 1 + ... + 1000's low bytes: each MOV BL,imm8 runs with the immediate just stored
+    paging()
+    mov(EDX, 0); mov(EBX, 0); mov(ECX, 1000)
+    loop = pos
+    e(b'\x88\xc8'); jmp(BASE + 0x2ff2)
+    back = pos
+    e(b'\x49'); jcc(5, loop)
+    done([EDX])
+    at(BASE + 0x2ff2)
+    e(b'\xa2' + I(BASE + 0x2ff8)); e(b'\xb3\x00\x01\xda')    # mov [imm], al; mov bl, imm; add edx, ebx
+    assert pos == BASE + 0x2ffb
+    jmp(back)
+elif test == 'cr2':        # CR2 as it was: the code before the page that isn't there never touches it
+    paging([BASE + 0x4000])
+    mov(EAX, 0x12345678); e(b'\x0f\x22\xd0')
+    mov(ECX, 50)
+    loop = pos
+    jmp(BASE + 0x3ff4)
+    back = pos
+    e(b'\x49'); jcc(5, loop)
+    e(b'\x0f\x20\xd0'); done([EAX])
+    at(BASE + 0x3ff4); e(b'\x90\x90\x90'); jmp(back)
+elif test == 'repio':      # MOVSD, EDI = ESI + 2, across into a page that isn't RAM (the VGA's text): what got there
+    paging(at_=[(0x206000, 0xb8000)])
+    mov(EBP, 200)
+    loop = pos
+    st(0x205ffc, 0x90902211)
+    mov(ESI, 0x205ffc); mov(EDI, 0x205ffe); mov(ECX, 1)
+    e(b'\xfc\xf3\xa5')
+    e(b'\x4d'); jcc(5, loop)
+    e(b'\x66\x8b\x1d' + I(0x205ffe)); e(b'\x31\xc0\x66\xa1' + I(0x206000)); e(b'\x81\xe3' + I(0xffff))
+    done([EAX, EBX])
+elif test == 'sti':        # one-shot PIT interrupts: STI last in its block, HLT after it; a lost one hangs
+    FLAG = 0x210000
+    paging()
+    isr = BASE + 0x1000
+    gate = (isr & 0xffff) | 0x10 << 16, (isr & 0xffff0000) | 0x8e00
+    st(0x240000 + 8 * 0x20, gate[0]); st(0x240000 + 8 * 0x20 + 4, gate[1])
+    st(0x241000, 0x07ff | (0x240000 & 0xffff) << 16); st(0x241004, 0x24)
+    e(b'\x0f\x01\x1d' + I(0x241000))
+    for p, v in ((0x20, 0x11), (0xa0, 0x11), (0x21, 0x20), (0xa1, 0x28), (0x21, 4), (0xa1, 2), (0x21, 1), (0xa1, 1),
+                 (0x21, 0xfe), (0xa1, 0xff)): outb(p, v)
+    mov(ECX, 30000)
+    loop = pos
+    e(b'\xfa'); st(FLAG, 0)
+    outb(0x43, 0x30)
+    e(b'\x89\xc8\x24\x7f\x0c\x01\xe6\x40\xb0\x00\xe6\x40')  # al = cl & 7f | 1: the count's low byte; high 0
+    e(b'\x89\xcb\x81\xe3' + I(0xfff) + b'\x43')               # ebx = (ecx & fff) + 1
+    d = pos
+    e(b'\x4b'); jcc(5, d)
+    jmp(BASE + 0x2fe3)
+    woke = pos
+    e(b'\x89\x0d' + I(RES + 4))
+    e(b'\x49'); jcc(5, loop)
+    mov(EAX, 0x600d); done([EAX, ECX])
+    at(isr); e(b'\x50\xc6\x05' + I(FLAG) + b'\x01\xb0\x20\xe6\x20\x58\xcf')
+    at(BASE + 0x2fe3)
+    e(b'\x80\x3d' + I(FLAG) + b'\x00'); jcc(5, woke)
+    assert pos == BASE + 0x2ff0
+    e(b'\xfb\xf4'); jmp(woke)
+else:
+    sys.exit(f'no case {test}')
+open(out, 'wb').write(img)

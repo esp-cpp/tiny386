@@ -17,6 +17,9 @@ recompiler and compares RAM, frame and registers (`BIOS=` the folder with bios.b
 linuxstart.bin from tiny386's release). `-DJIT_EXIT_STATS` counts why the compiled code returned, and
 `JITDUMP=1` (in EXTRA) writes it to jit.bin (`riscv32-esp-elf-objdump -b binary -m riscv:rv32 -D jit.bin`).
 
+`gen_cases32.py <case>` writes single cases the random programs don't make (page ends, STI before HLT, a REP's
+element across into something else than RAM), each with the result expected.
+
 It prints the RAM's and the frame's hashes at the end (the RAM without 0xa0000-0x100000,
 where tiny386 keeps its own structures), and with -DFAST_JIT the recompiler's counts.
 Timings under QEMU say little about a chip: its fence.i drops QEMU's translations.

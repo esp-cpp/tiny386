@@ -355,12 +355,17 @@ static int fast_rep(CPUI386 *cpu, int op, int sg, unsigned nullsegs, struct pd_b
 					b[i] = (u8) (v >> (8 * i));
 				}
 			}
-			for (int i = 0; i < n; i++) {
-				u8 *const q = fast_rep_ptr(cpu, ld + i, 1, 1);
-				if (!q || !fast_rep_mark(cpu, q, 1, cur, u))
-					return 0;   /* (the bytes before it again, the same, by the handler) */
-				*q = b[i];
-			}
+			/* (nothing stored unless all of it can be: the handler reads the element again, and the
+			 * bytes stored may be its source's) */
+			u8 *q[4];
+			for (int i = 0; i < n; i++)
+				if (!(q[i] = fast_rep_ptr(cpu, ld + i, 1, 1)))
+					return 0;
+			for (int i = 0; i < n; i++)
+				if (!fast_rep_mark(cpu, q[i], 1, cur, u))
+					return 0;
+			for (int i = 0; i < n; i++)
+				*q[i] = b[i];
 			cnt = 1;
 		} else {
 			const uword hi = movs && si > di ? si : di, lo = movs && si < di ? si : di;
@@ -982,6 +987,14 @@ static size_t pd_decode(CPUI386 *cpu, struct pd_block *bk, const u8 *host, const
 	if (!n) {
 		bk->n = bk->nbytes = bk->span = 0;
 	} else {
+		/* STI last: fast_ops.h's, which runs the next instruction whatever steps are left (an interrupt
+		 * between STI and HLT would leave HLT waiting for another) */
+		struct pd_uop *const l = &bk->u[n - 1];
+		if (l->op == PD_sti) {
+			l->op = PD_classic;
+			l->link = PD_NOLINK;
+			l->r = l->rm = 1;
+		}
 		struct pd_uop *e = &bk->u[n++];
 		e->op = PD_end;
 		e->link = PD_NOLINK;
