@@ -73,6 +73,8 @@ struct pd_block {
 	u16 cap;                   /* room for uops and code (pd_redo) */
 #ifdef FAST_JIT
 	void *jit[2];              /* the recompiler's code for the uops (fast_jit.h), for a 32-bit, a 16-bit stack */
+	void *jlink[2];            /* where other blocks' code jumps to it: its checks before that code (or, with
+				    * none, jit_linkfail: never NULL once there is code) */
 	unsigned jit_gen;          /* jit_gen when compiled (else none: jit_enter) */
 	u16 jit_hits;              /* runs before it was compiled */
 	u8 jit_segs;               /* segments it reads through (a null one: not run) */
@@ -91,6 +93,15 @@ _Static_assert(offsetof(CPUI386, gprx_zero) == PD_NOREG, "PD_NOREG: a zero after
  * without checking for NULL) */
 static struct pd_block pd_nolink_block;
 #define PD_NOLINK (&pd_nolink_block)
+static void *jit_linkfail[2];
+static void jit_start(void);
+static inline void pd_nocode(struct pd_block *bk)
+{
+	for (int i = 0; i < 2; i++) {
+		bk->jit[i] = NULL;
+		bk->jlink[i] = jit_linkfail[i];
+	}
+}
 #else
 #define PD_NOLINK NULL
 #endif
@@ -240,6 +251,9 @@ static bool pd_init(CPUI386 *cpu)
 		const size_t ten = PD_TENURED ? (size_t) ((uint64_t) pd_size * PD_TENURED / FAST_PD_SIZE) & ~(size_t) 15 : 0;
 		pd_nend = pd_tarena = pd_arena + pd_size - ten;
 		pd_tend = pd_arena + pd_size;
+#ifdef FAST_JIT
+		jit_start();   /* (before any block: their jlink) */
+#endif
 	} else if (cpu == owner && cpu->phys_mem == mem) {
 		return true;
 	}
@@ -951,7 +965,7 @@ static size_t pd_decode(CPUI386 *cpu, struct pd_block *bk, const u8 *host, const
 	int n = 0;
 	bool stop = false;
 #ifdef FAST_JIT
-	bk->jit[0] = bk->jit[1] = NULL;
+	pd_nocode(bk);
 	bk->jit_gen = 0;   /* (pd_flush made jit_gen 1 or more: jit_enter starts its count) */
 	bk->jit_segs = 0;
 	bk->jit_hits = 0;
@@ -1130,7 +1144,7 @@ static struct pd_block *pd_tenure(struct pd_block *bk)
 			}
 	bk->host = NULL;
 	bk->ep = pd_ep - 1;
-	bk->jit[0] = bk->jit[1] = NULL;
+	pd_nocode(bk);
 	return t;
 }
 #endif
@@ -1251,7 +1265,7 @@ static bool pd_patch(CPUI386 *cpu, struct pd_block *bk)
 	memcpy((u8 *) PD_CODE(bk) + bk->dlo, bk->host + bk->dlo, bk->dhi - bk->dlo);
 	bk->dhi = 0;
 #ifdef FAST_JIT
-	bk->jit[0] = bk->jit[1] = NULL;   /* (other uops now) */
+	pd_nocode(bk);   /* (other uops now) */
 	bk->jit_gen = 0;
 #endif
 	return true;

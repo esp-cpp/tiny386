@@ -616,8 +616,8 @@ static void jit_jump(struct jit_ctx *c, int m, struct pd_block *const *lk)
 /* A jump to host address t (a relative jump's, the block's end), after m uops, by the uop whose link slot is
  * lk (the flags in cc already). To a place in this block's page, not near its end, the slot's block is t's
  * (pd_go, jit_h_find only put one for the place there; for this code16), in the window (the page's, or one with
- * all of it), all its code too: what's left to check is steps, its epoch, its segments, its code. To the
- * block itself (a loop): only the steps. Else, or when they fail, the shared jump. */
+ * all of it), all its code too: what's left to check is steps, its epoch, its segments, its code (its jlink).
+ * To the block itself (a loop): only the steps. Else, or when they fail, the shared jump. */
 static void jit_jump_to(struct jit_ctx *c, int m, struct pd_block *const *lk, const u8 *t)
 {
 	struct jit_buf *jb = &c->b;
@@ -633,33 +633,88 @@ static void jit_jump_to(struct jit_ctx *c, int m, struct pd_block *const *lk, co
 		je(jb, rv_jal(R_ZERO, (int) ((uintptr_t) jit_slow[c->bk->code16][c->sp16] - (uintptr_t) jb->p)));
 		return;
 	}
+	if (t != c->bk->host) {
+		/* the checks are the target's (jit_link_head), once and not in each jump to it; the slot always has a
+		 * block (pd_nolink at least), a block always a jlink. a1, a2: the slot, its block */
+		jit_la(jb, R_A1, lk);
+		LW(R_A2, R_A1, 0);
+		LW(R_A5, R_A2, (int) offsetof(struct pd_block, jlink) + 4 * c->sp16);
+		JALR(R_ZERO, R_A5, 0);
+		return;
+	}
 	/* (the shared part after the block's code) */
 	const int i = c->nji++;
 	c->jitem[i].t = t;
 	c->jitem[i].lk = lk;
-	if (t == c->bk->host) {
-		const int back = (int) ((uintptr_t) c->start - (uintptr_t) jb->p);
-		if (back >= -4096) {
-			je(jb, rv_b(BGE, R_S6, R_ZERO, back));
-			jit_jump_if(c, i, BEQ, R_ZERO, R_ZERO);
-		} else {
-			jit_jump_if(c, i, BLT, R_S6, R_ZERO);
-			je(jb, rv_jal(R_ZERO, back));
-		}
-		return;
+	const int back = (int) ((uintptr_t) c->start - (uintptr_t) jb->p);
+	if (back >= -4096) {
+		je(jb, rv_b(BGE, R_S6, R_ZERO, back));
+		jit_jump_if(c, i, BEQ, R_ZERO, R_ZERO);
+	} else {
+		jit_jump_if(c, i, BLT, R_S6, R_ZERO);
+		je(jb, rv_jal(R_ZERO, back));
 	}
-	/* (the slot always has a block, pd_nolink at least: its fields loaded at once) */
-	jit_lw_abs(jb, R_T0, lk);
-	jit_jump_if(c, i, BLT, R_S6, R_ZERO);
-	LW(R_T1, R_T0, (int) offsetof(struct pd_block, ep));
-	LBU(R_T2, R_T0, (int) offsetof(struct pd_block, jit_segs));
-	LW(R_T3, R_T0, (int) offsetof(struct pd_block, jit) + 4 * c->sp16);
-	jit_jump_if(c, i, BNE, R_T1, R_S7);
-	AND(R_T2, R_T2, R_S9);
-	jit_jump_if(c, i, BNE, R_T2, R_ZERO);
-	jit_jump_if(c, i, BEQ, R_T3, R_ZERO);
-	SW(R_T0, R_S5, RUN(bk));
-	JALR(R_ZERO, R_T3, 0);
+}
+
+/* Before a block's code: where other blocks' jumps to it come (bk->jlink; a1: the link slot, a2: this block):
+ * steps left, the block's epoch, no null segment it reads through (which: known after its code, *segs patched
+ * then), else jit_linkfail. */
+static jcode *jit_link_head(struct jit_ctx *c, jcode **segs)
+{
+	struct jit_buf *jb = &c->b;
+	jcode *const fail = jb->p;
+#define FAIL_IF(f3, a, b) je(jb, rv_b(f3, a, b, (int) ((uintptr_t) fail - (uintptr_t) jb->p)))
+	je(jb, rv_jal(R_ZERO, (int) ((uintptr_t) jit_linkfail[c->sp16] - (uintptr_t) jb->p)));
+	jcode *const head = jb->p;
+	FAIL_IF(BLT, R_S6, R_ZERO);
+	LW(R_A5, R_A2, (int) offsetof(struct pd_block, ep));
+	FAIL_IF(BNE, R_A5, R_S7);
+	*segs = jb->p;
+	ANDI(R_A5, R_S9, 0);
+	FAIL_IF(BNE, R_A5, R_ZERO);
+#undef FAIL_IF
+	SW(R_A2, R_S5, RUN(bk));
+	return head;
+}
+
+/* where the jump by the link slot lk of a uop of bk goes (jit_jump_to's t) */
+static const u8 *jit_h_target(const struct pd_block *bk, struct pd_block *const *lk, uintptr_t ipd)
+{
+	const struct pd_uop *u = (const struct pd_uop *) ((const u8 *) lk - offsetof(struct pd_uop, link));
+	if (u->op == PD_end) return bk->host + u->ip;
+	const u8 *nx = bk->host + u[1].ip;
+	return bk->code16 ? (const u8 *) (ipd + (((uintptr_t) nx - ipd + u->d) & 0xffff)) : nx + (s32) u->d;
+}
+
+/* A jump by a link slot (a1) whose block (a2) can't run now or has no code (one per stack size): the shared
+ * jump, to the block's place, or with none (pd_nolink, one tenured since) to where the uop jumps */
+static jcode *jit_linkfail_stub(struct jit_buf *jb, int sp16)
+{
+	jcode *const stub = jb->p;
+	struct jit_fixes has = { .n = 0 }, c16 = { .n = 0 };
+	LW(R_A3, R_A2, (int) offsetof(struct pd_block, host));
+	jfix_branch(jb, &has, BNE, R_A3, R_ZERO);
+	SW(R_A1, R_SP, JF_A1);
+	SW(R_RA, R_SP, JF_KEEP);
+	SW(R_A6, R_SP, JF_KEEP + 4);
+	SW(R_A7, R_SP, JF_KEEP + 8);
+	LW(R_A0, R_S5, RUN(bk));
+	MV(R_A2, R_S8);
+	jit_li(jb, R_T0, (u32) (uintptr_t) jit_h_target);
+	JALR(R_RA, R_T0, 0);
+	MV(R_A3, R_A0);
+	LW(R_A1, R_SP, JF_A1);
+	LW(R_RA, R_SP, JF_KEEP);
+	LW(R_A6, R_SP, JF_KEEP + 4);
+	LW(R_A7, R_SP, JF_KEEP + 8);
+	jfix_bind(jb, &has);
+	LW(R_T0, R_S5, RUN(bk));                             /* (the block jumping: pd_nolink's code16 is none) */
+	LBU(R_T0, R_T0, (int) offsetof(struct pd_block, code16));
+	jfix_branch(jb, &c16, BNE, R_T0, R_ZERO);
+	je(jb, rv_jal(R_ZERO, (int) ((uintptr_t) jit_slow[0][sp16] - (uintptr_t) jb->p)));
+	jfix_bind(jb, &c16);
+	je(jb, rv_jal(R_ZERO, (int) ((uintptr_t) jit_slow[1][sp16] - (uintptr_t) jb->p)));
+	return stub;
 }
 
 static void jit_rel_target(struct jit_ctx *c, const u8 *nx, s32 d);
@@ -2239,6 +2294,7 @@ static bool jit_shared(void)
 	JALR(R_ZERO, R_A2, 0);
 	for (int k16 = 0; k16 < 2; k16++)
 		for (int s16 = 0; s16 < 2; s16++) jit_slow[k16][s16] = jit_slow_stub(jb, k16, s16);
+	for (int s16 = 0; s16 < 2; s16++) jit_linkfail[s16] = jit_linkfail_stub(jb, s16);
 	for (int w = 0; w < 2; w++)
 		for (int z = 0; z < 4; z++) jit_access[w][z] = jit_access_stub(jb, w, 1 << z);
 	jit_pf_exits(jb);
@@ -2266,6 +2322,7 @@ static void jit_evict(const jcode *from, const jcode *to)
 			for (int i = 0; i < 2; i++)
 				if ((const jcode *) bk->jit[i] >= from && (const jcode *) bk->jit[i] < to) {
 					bk->jit[i] = NULL;
+					bk->jlink[i] = jit_linkfail[i];
 					bk->jit_done &= ~(1 << i);
 					bk->jit_hits = 0;
 				}
@@ -2285,18 +2342,22 @@ static void jit_room(void)
 	}
 }
 
+/* the code's memory and shared parts (pd_init, before there are blocks) */
+static void jit_start(void)
+{
+	jit_code_bytes = JIT_CODE_SIZE;
+	jit_code = jit_code_alloc(&jit_code_bytes);
+	if (jit_code_bytes > JIT_CODE_MOST) jit_code_bytes = JIT_CODE_MOST;
+	if (!jit_code || jit_code_bytes < 4 * JIT_BLOCK_MOST || !jit_shared()) jit_failed = true;
+	pd_nocode(&pd_nolink_block);
+}
+
 /* compile bk's uops (from the first, as far as known ones go): bk->jit, or bk->jit_done if not worth it */
 static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintptr_t ipd, bool flat)
 {
 	const int sp16 = sp_mask != 0xffffffffu;
 	bk->jit_done |= 1 << sp16;
 	if (jit_failed) return;
-	if (!jit_code) {
-		jit_code_bytes = JIT_CODE_SIZE;
-		jit_code = jit_code_alloc(&jit_code_bytes);
-		if (jit_code_bytes > JIT_CODE_MOST) jit_code_bytes = JIT_CODE_MOST;
-		if (!jit_code || jit_code_bytes < 4 * JIT_BLOCK_MOST || !jit_shared()) { jit_failed = true; return; }
-	}
 	jit_room();
 	jit_imm_bad = false;
 	/* (c is big with the cold parts' lists; an uop only adds to them, and only between uops does jit_cold_flush
@@ -2310,7 +2371,6 @@ static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintpt
 	c.b.end = jit_free + JIT_BLOCK_MOST / sizeof(jcode);
 	c.cpu = cpu;
 	c.bk = bk;
-	c.start = jit_free;
 	c.ipd = ipd;
 	c.flat = flat;
 	c.sp16 = sp16;
@@ -2319,6 +2379,8 @@ static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintpt
 	c.cc_op = -1;
 	c.cc_mask = -1;
 	struct jit_buf *jb = &c.b;
+	jcode *segs, *const head = jit_link_head(&c, &segs);
+	c.start = jb->p;
 	int k, done = 0;
 	for (k = 0; k < bk->n && !jb->full && !c.dead; k++) {
 		const struct pd_uop *u = &bk->u[k];
@@ -2350,9 +2412,11 @@ static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintpt
 	}
 	jit_cold_flush(&c, false);
 	if (jb->full || jit_imm_bad) return;
+	jpatch(segs, RV_I(c.segs, R_S9, 7, R_A5, 0x13));     /* (ANDI) */
 	const size_t bytes = (jb->p - jit_free) * sizeof(jcode);
 	jit_code_sync(jit_free, bytes);
-	bk->jit[sp16] = jit_free;
+	bk->jit[sp16] = c.start;
+	bk->jlink[sp16] = head;
 	jit_st.blocks++;
 	jit_st.uops += done;
 	jit_st.bytes += bytes;
@@ -2374,7 +2438,7 @@ static inline int jit_enter(CPUI386 *cpu, struct pd_block *bk, struct jit_run *r
 	/* (the segments' bases change while the code runs only by a load that leaves s9's mask the same: jit_h_seg) */
 	if (cpu->seg[SEG_ES].base | cpu->seg[SEG_SS].base | cpu->seg[SEG_DS].base) r->nullsegs |= JIT_FLAT;
 	if (bk->jit_gen != jit_gen) {
-		bk->jit[0] = bk->jit[1] = NULL;
+		pd_nocode(bk);
 		bk->jit_gen = jit_gen;
 		bk->jit_hits = 0;
 		bk->jit_done = 0;
