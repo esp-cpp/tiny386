@@ -77,7 +77,26 @@ void fast_lfb_map(uint32_t paddr, uint32_t size, void *host, volatile int *dirty
 	fast_lfb_dirty = dirty;
 	ftlb_cr0 = -1;   /* (its pages as MMIO in no entry: they weren't in any) */
 }
-void fast_lfb_rearm(void) { ftlb_cr0 = -1; }   /* (another thread's: fast_exec flushes at its next start) */
+/* (maybe another thread's: fast_exec takes the frame buffer's pages out of the TLB for writes at its next start,
+ * ftlb_lfb_unwrite. Once a frame it was the whole TLB: Windows 95 then missed in it all over again, at up to 60
+ * frames a second, and the recompiled code's jumps to other pages went back to fast_exec for it) */
+static volatile bool ftlb_lfb_rearm;
+void fast_lfb_rearm(void) { ftlb_lfb_rearm = true; }
+
+/* the TLB's entries that map the frame buffer: not for writes, so the next write to it misses (and marks it) */
+static noinline void ftlb_lfb_unwrite(void)
+{
+	ftlb_lfb_rearm = false;
+	if (!fast_lfb_size)
+		return;
+	const uintptr_t lo = (uintptr_t) fast_lfb_host, n = fast_lfb_size;
+	for (int k = 0; k < 2; k++)
+		for (int i = 0; i < FTLB_N; i++) {
+			struct ftlb_entry *e = &ftlb_both[k][i];
+			if (e->wtag != (uword) -1 && ((uintptr_t) e->wtag << 12) + e->delta - lo < n)
+				e->wtag = e->jtag = -1;
+		}
+}
 
 /* flushed with tiny386's TLB (tlb_gen), when paging or CR3 changes, or for another CPU (cpui386_step) */
 static inline void ftlb_check(CPUI386 *cpu)
@@ -87,6 +106,8 @@ static inline void ftlb_check(CPUI386 *cpu)
 		ftlb_flush(cpu);
 	else
 		ftlb = ftlb_for(cpu);
+	if (unlikely(ftlb_lfb_rearm))
+		ftlb_lfb_unwrite();
 }
 
 /* host address of a size-byte access, filling the TLB; NULL if not plain RAM, across pages, or faulting */
@@ -366,6 +387,52 @@ static noinline bool fast_window(CPUI386 *cpu, uword eip, struct fast_win *w)
 	return true;
 }
 
+/* host address of code at lin (paging on) when it's RAM, through the TLB for reads; NULL otherwise */
+static const u8 *fast_code_host(CPUI386 *cpu, uword lin)
+{
+	struct ftlb_entry *e = &ftlb[(lin >> 12) & (FTLB_N - 1)];
+	u8 *host;
+	if (e->rtag == lin >> 12)
+		host = (u8 *) (uintptr_t) (lin + e->delta);
+	else if (!(host = ftlb_miss(cpu, lin, 1, 0)))
+		return NULL;
+	return (uword) (host - cpu->phys_mem) < FAST_RAM_SIZE(cpu) ? host : NULL;
+}
+
+/* An instruction in a page's last 15 bytes (fast_window's windows end before them: one there may go on into the
+ * next page): with paging on, that page's last bytes and the next page's first 15 copied together, for
+ * fast_ops.h's handlers to run the instruction there (not tiny386's, nor blocks: stitched). The window is that
+ * one instruction: the next one there is copied again, with whatever this one stored to it. Windows 95 had loops
+ * whose head was there: tiny386 ran it every time round. */
+static u8 fast_stitch_buf[32];
+static bool fast_stitch(CPUI386 *cpu, uword eip, bool code16, struct fast_win *w)
+{
+	if (!(cpu->cr0 & CR0_PG) || (code16 && eip > 0xffff - 30))
+		return false;
+	const uword lin = cpu->seg[SEG_CS].base + eip, o = lin & 0xfff;
+	if (o < 4096 - 15)
+		return false;
+	const uword n = 4096 - o;
+	const u8 *const a = fast_code_host(cpu, lin);
+	if (!a)
+		return false;
+	/* (a next page that isn't there is no fault yet: the instruction may end before it) */
+	const uword cr2 = cpu->cr2, excno = cpu->excno, excerr = cpu->excerr;
+	const u8 *const b = fast_code_host(cpu, lin + n);
+	if (!b) {
+		cpu->cr2 = cr2;
+		cpu->excno = excno;
+		cpu->excerr = excerr;
+		return false;
+	}
+	memcpy(fast_stitch_buf, a, n);
+	memcpy(fast_stitch_buf + n, b, 15);
+	w->pc = w->lo = fast_stitch_buf;
+	w->len = 1;
+	w->ipd = (uintptr_t) fast_stitch_buf - eip;
+	return true;
+}
+
 
 #ifdef FAST_PD
 #include "fast_pd.h"
@@ -438,6 +505,7 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 	uword mlin;                   /* MMIO access: linear address, size, value (stores), register (loads) */
 	u32 mval;
 	int msize, mreg;
+	bool stitched = false;        /* the window is fast_stitch's copy: no blocks from it */
 #ifdef FAST_PD
 	/* pre-decoded blocks (fast_pd.h): the uop running, its block, the block's code, the jump's link slot */
 	const struct pd_uop *pu = NULL;
@@ -453,8 +521,8 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 	 * it wrote: fast_ram_written) */
 #define PD_UNCALL do { if (pd_call) { pd_call = false; steps += pd_saved; } } while (0)
 #define PD_GO_ON (!cpu->halt && (cpu->flags & VM) == vm0 && !(cpu->intr && (cpu->flags & IF)))
-#define PD_ENTER do { if (pd_on) goto pd_enter; } while (0)
-#define PD_JUMPED do { if (pd_on) goto pd_jumped; } while (0)
+#define PD_ENTER do { if (pd_on && !stitched) goto pd_enter; } while (0)
+#define PD_JUMPED do { if (pd_on && !stitched) goto pd_jumped; } while (0)
 #else
 #define PD_ENTER do { } while (0)
 #define PD_JUMPED do { } while (0)
@@ -554,7 +622,11 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 	/* code window around eip, or the instruction goes to tiny386 */
 #define WINDOW(eip) do { \
 		struct fast_win _w; \
-		if (!fast_window(cpu, (eip), &_w)) goto slow_eip; \
+		stitched = false; \
+		if (!fast_window(cpu, (eip), &_w)) { \
+			if (!fast_stitch(cpu, (eip), code16, &_w)) goto slow_eip; \
+			stitched = true; \
+		} \
 		pc = _w.pc; win_lo = _w.lo; win_end = _w.lo + _w.len; ipd = _w.ipd; \
 	} while (0)
 

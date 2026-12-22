@@ -190,6 +190,35 @@ pd_movs##A##SFX: { PD_BEGIN; u8 *s, *d; PD_PTR(s, PD_SG(pu), LI(6), N, 0, pd_slo
 	PD_STR1(32, b, 1, fr8, fw8, fm8, fs8, lreg32, sreg32)
 	PD_STR1(32, w, 2, lreg16, sreg16, fm16, fs16, lreg32, sreg32)
 	PD_STR1(32, d, 4, lreg32, sreg32, fm32, fs32, lreg32, sreg32)
+	// ---- BT BTS BTR BTC Ev,Gv / Ev,Ib (as fast_ops.h: in memory a register's bit offset reaches the word or
+	// dword it's in, unsigned; CF the bit, the other flags as they were)
+#define PD_BTL(n) pd_##n:
+	PD_BT(PD_BTL, bt) PD_BT(PD_BTL, bts) PD_BT(PD_BTL, btr) PD_BT(PD_BTL, btc) {
+#undef PD_BTL
+	PD_BEGIN;
+	const int _g = pu->op - PD_bt_rrw, _k = _g >> 3, _f = _g & 7, _d = _f & 1;
+	const u32 _n = _d ? 32 : 16, _off = (_f & 4) ? pu->i : _d ? lreg32(pu->r) : lreg16(pu->r);
+	u32 _v;
+	u8 *_p = NULL;
+	if (_f & 2) {
+		PD_EA(_o);
+		uword _a = _o;
+		if (!(_f & 4)) _a += _off / _n * (_n / 8);
+		PD_PTR(_p, PD_SG(pu), _a, _n / 8, _k != 0, pd_slow);
+		_v = _d ? fm32(_p) : fm16(_p);
+	} else {
+		_v = _d ? lreg32(pu->rm) : lreg16(pu->rm);
+	}
+	const u32 _b = _off % _n, _bit = (_v >> _b) & 1;
+	if (_k) {
+		_v = _k == 1 ? _v | (1u << _b) : _k == 2 ? _v & ~(1u << _b) : _v ^ (1u << _b);
+		if (_p) { if (_d) fs32(_p, _v); else fs16(_p, _v); }
+		else if (_d) sreg32(pu->rm, _v);
+		else sreg16(pu->rm, _v);
+	}
+	cpu->cc.mask &= ~CF;
+	if (_bit) cpu->flags |= CF; else cpu->flags &= ~CF;
+	PD_NEXT; }
 	// ---- REP STOS MOVS: fast_rep, else as pd_classic (fast_ops.h's, the block left after it)
 #define PD_REPL(n) pd_##n:
 	PD_S3(PD_REPL, rstos16) PD_S3(PD_REPL, rstos32) PD_S3(PD_REPL, rmovs16) PD_S3(PD_REPL, rmovs32) {
@@ -260,6 +289,27 @@ pd_pop_mw: { PD_BEGIN; uword _sp0 = REGi(4); PD_STACK(s, 0, 2, 0); u16 _v = fm16
 pd_pop_md: { PD_BEGIN; uword _sp0 = REGi(4); PD_STACK(s, 0, 4, 0); u32 _v = fm32(s);
 	SP_ADD(4); PD_EA(_o); set_sp(_sp0, sp_mask); u8 *p; PD_PTR(p, PD_SG(pu), _o, 4, 1, pd_slow); fs32(p, _v); SP_ADD(4); PD_NEXT; }
 pd_cli: { PD_BEGIN; if (get_IOPL(cpu) < cpu->cpl) goto pd_slow; cpu->flags &= ~IF; PD_NEXT; }
+// STI, POPF: but when they'd let an interrupt in (or POPF sets TF): fast_ops.h's, which then leaves after them
+pd_sti: { PD_BEGIN;
+#ifndef FAST_VERIFY
+	if (get_IOPL(cpu) < cpu->cpl) goto pd_slow;
+	if (!cpu->intr) { cpu->flags |= IF; PD_NEXT; }
+#endif
+	goto pd_classic; }
+pd_popfw: pd_popfd: { PD_BEGIN;
+#ifndef FAST_VERIFY
+	if (!V86_IOPL3) goto pd_slow;
+	const int _n = pu->op == PD_popfw ? 2 : 4;
+	PD_STACK(s, 0, _n, 0);
+	const uword _f = fast_popf(cpu, _n == 2 ? fm16(s) : fm32(s), _n);
+	if (!(_f & TF) && !(cpu->intr && (_f & IF))) {
+		SP_ADD(_n);
+		cpu->flags = _f;
+		cpu->cc.mask = 0;
+		PD_NEXT;
+	}
+#endif
+	goto pd_classic; }
 pd_pushfw: { PD_BEGIN; if (!V86_IOPL3) goto pd_slow; PD_STACK(s, -2, 2, 1); refresh_flags(cpu); cpu->cc.mask = 0;
 	SP_ADD(-2); fs16(s, cpu->flags); PD_NEXT; }
 pd_pushfd: { PD_BEGIN; if (!V86_IOPL3) goto pd_slow; PD_STACK(s, -4, 4, 1); refresh_flags(cpu); cpu->cc.mask = 0;
@@ -333,6 +383,7 @@ pd_classic:   // unknown instruction, by fast_ops.h; with steps = 0 its NEXT exi
 pd_go:   // pc: next instruction; lk: the link slot of the uop that came here
 	if (unlikely(steps < 0)) goto out;   /* first: refill runs blocks without a check (pages jumping to each other) */
 	if (unlikely((uintptr_t) pc - (uintptr_t) win_lo >= (uintptr_t) win_end - (uintptr_t) win_lo)) goto refill;
+	if (unlikely(stitched)) DISPATCH;   /* (fast_stitch's copy, e.g. after a classic instruction reloaded: no blocks) */
 	bk = *lk;
 	if (likely(bk && bk->host == pc && bk->code16 == code16 && (uintptr_t) (pc + bk->span) < (uintptr_t) win_end))
 		goto pd_run;
@@ -347,6 +398,7 @@ pd_jumped:   // from fast_ops.h, after a jump to pc
 	if (unlikely(--steps < 0)) goto out;
 	if (unlikely((uintptr_t) pc - (uintptr_t) win_lo >= (uintptr_t) win_end - (uintptr_t) win_lo)) goto refill;
 pd_enter:   // pc in the code window: run blocks from there
+	if (unlikely(stitched)) DISPATCH;
 	bk = pd_get(cpu, pc, win_end, code16);
 pd_try:   // bk from pd_get: checked
 	if (unlikely(!bk || !bk->n)) DISPATCH;

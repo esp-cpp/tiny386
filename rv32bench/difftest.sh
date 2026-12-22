@@ -22,6 +22,8 @@ INI
 # the reference: x87 by tiny386 when built so (X87= OUT=bench-nox87.elf build.sh), else the pre-decoded blocks
 REF=bench.elf
 [ -f $R/bench-nox87.elf ] && REF=bench-nox87.elf
+# (REF_ELF: another reference, e.g. REP STOS MOVS, STI, POPF by fast_ops.h: OUT=bench-ref.elf build.sh -DPD_REP=0 -DPD_STI_POPF=0)
+REF=${REF_ELF:-$REF}
 bad=0
 for seed in $(seq $1 $(($1 + $2 - 1))); do
   python3 -I $R/gen_rand32.py $seed $W/rand.bin ${3:-200} ${4:-300} > /dev/null
