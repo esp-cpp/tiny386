@@ -51,6 +51,16 @@ struct CPUI386 {
 
 	FPU *fpu;
 
+	/* (near the start: the recompiler's stores to it are 2-byte ones then) */
+	struct {
+		u16 op;          /* (op, mask: one word, for a front end storing both at once) */
+		u16 mask;
+		uword dst;
+		uword dst2;
+		uword src1;
+		uword src2;
+	} cc;
+
 	struct {
 		uword sel;
 		uword base;
@@ -72,15 +82,6 @@ struct CPUI386 {
 		uword xaddr;
 		uword paddr;
 	} ifetch;
-
-	struct {
-		u16 op;          /* (op, mask: one word, for a front end storing both at once) */
-		u16 mask;
-		uword dst;
-		uword dst2;
-		uword src1;
-		uword src2;
-	} cc;
 
 	struct {
 		int size;
