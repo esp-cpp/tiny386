@@ -401,16 +401,21 @@ static struct pd_block *jit_h_find(const u8 *host, struct pd_block **lk, int cod
  * it, the flags in cc. On into the next block's code when fast_exec would run that block next (pd_go, pd_run,
  * jit_enter): the slot's block, or the hash's (jit_h_find), in the window, checked this epoch (ep: s7), no
  * null segment it reads through, with code; else back to fast_exec with the jump. (Code taken from its block
- * leaves its jit[] NULL: jit_room.) */
+ * leaves its jit[] NULL: jit_room.) A jump out of the window with paging on (another page: Windows 95's calls
+ * and returns, mostly) takes the target's page as the window, as fast_exec's refill would, when the TLB has it
+ * for reads: a3 - s8 is its eip, the TLB gives its host address; the run's window and ipd (s8) are then the
+ * page's (fast_exec takes them back from the run). */
 static u32 *jit_slow_stub(struct jit_buf *jb, int code16, int sp16)
 {
 	u32 *const stub = jb->p;
-	struct jit_fixes f = { .n = 0 }, nf = { .n = 0 };   /* f: to fast_exec; nf: to the lookup */
+	struct jit_fixes f = { .n = 0 }, nf = { .n = 0 }, xw = { .n = 0 };   /* f: to fast_exec; nf: to the lookup;
+									       * xw: to another page */
 	jfix_branch(jb, &f, BLT, R_S6, R_ZERO);              /* no steps left: pd_go stops there */
 	LW(R_T3, R_S5, RUN(win_lo));
 	LW(R_T4, R_S5, RUN(win_len));
 	SUB(R_T1, R_A3, R_T3);
-	jfix_branch(jb, &f, BGEU, R_T1, R_T4);               /* outside the window */
+	jfix_branch(jb, &xw, BGEU, R_T1, R_T4);              /* outside the window */
+	u32 *const inwin = jb->p;                            /* (another page's comes back here with t1, t4) */
 	LW(R_T0, R_A1, 0);                                   /* t0: the block the jump went to last */
 	jfix_branch(jb, &nf, BEQ, R_T0, R_ZERO);
 	LW(R_T2, R_T0, (int) offsetof(struct pd_block, host));
@@ -456,10 +461,46 @@ static u32 *jit_slow_stub(struct jit_buf *jb, int code16, int sp16)
 	je(jb, rv_jal(R_ZERO, (int) ((uintptr_t) found - (uintptr_t) jb->p)));
 	jfix_bind(jb, &f);
 	/* the jump to fast_exec */
+	u32 *const to_exec = jb->p;
+#define TO_EXEC(f3, a, b) je(jb, rv_b(f3, a, b, (int) ((uintptr_t) to_exec - (uintptr_t) jb->p)))
 	SW(R_A3, R_S5, RUN(pc));
 	SW(R_A1, R_S5, RUN(lk));
 	ADDI(R_A0, R_ZERO, -1);
 	je(jb, rv_jal(R_ZERO, (int) ((uintptr_t) jit_exit - (uintptr_t) jb->p)));
+	/* another page: with paging on, its window (fast_window's: the page but its last 15 bytes), when the TLB
+	 * maps its eip for reads, to RAM */
+	jfix_bind(jb, &xw);
+	LW(R_T2, R_S0, OFF(cr0));
+	TO_EXEC(BGE, R_T2, R_ZERO);                          /* (CR0_PG is bit 31) no paging */
+	SUB(R_T0, R_A3, R_S8);                               /* t0: the eip */
+	LW(R_T2, R_S0, OFF(seg[SEG_CS].base));
+	ADD(R_T5, R_T0, R_T2);                               /* t5: linear */
+	SRLI(R_T6, R_T5, 12);
+	ANDI(R_T2, R_T6, FTLB_N - 1);
+	SLLI(R_T2, R_T2, 4);
+	ADD(R_T2, R_T2, R_S1);                               /* t2: the TLB entry */
+	LW(R_T3, R_T2, (int) offsetof(struct ftlb_entry, rtag));
+	TO_EXEC(BNE, R_T3, R_T6);                            /* not in the TLB (for reads) */
+	ANDI(R_T6, R_T5, 0xfff);                             /* t6: the place in the page */
+	SLTIU(R_T3, R_T6, 4096 - 15);
+	TO_EXEC(BEQ, R_T3, R_ZERO);                          /* in its last 15 bytes */
+	LW(R_T1, R_T2, (int) offsetof(struct ftlb_entry, delta));
+	ADD(R_T4, R_T5, R_T1);                               /* t4: the host address */
+	LW(R_T1, R_S0, OFF(phys_mem));
+	SUB(R_T1, R_T4, R_T1);
+	jit_lw_abs(jb, R_T3, &pd_ram);
+	TO_EXEC(BGEU, R_T1, R_T3);                           /* not RAM */
+#undef TO_EXEC
+	SUB(R_T3, R_T4, R_T6);
+	SW(R_T3, R_S5, RUN(win_lo));                         /* the window: the page */
+	jit_li(jb, R_T3, 4096 - 15);
+	SW(R_T3, R_S5, RUN(win_len));
+	SUB(R_S8, R_T4, R_T0);                               /* ipd: host - eip */
+	SW(R_S8, R_S5, RUN(ipd));
+	MV(R_A3, R_T4);
+	MV(R_T1, R_T6);
+	jit_li(jb, R_T4, 4096 - 15);
+	je(jb, rv_jal(R_ZERO, (int) ((uintptr_t) inwin - (uintptr_t) jb->p)));
 	return stub;
 }
 
@@ -1464,6 +1505,24 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 		}
 		return true;
 	}
+	/* REP STOS MOVS: fast_rep, the registers through gprx (its segments in jit_segs: none null); 0 (not all
+	 * done, the registers as far as it got): before the uop (the handler's then) */
+	if (hi >= PD_rstos16b && hi <= PD_rmovs32d) {
+		const bool movs = hi >= PD_rmovs16b;
+		c->segs |= (1u << SEG_ES) | (movs ? 1u << PD_SG(u) : 0);
+		jit_flush(c);   /* (a3 a4 a5 are the helper's then) */
+		static const u8 rr[4] = { 0, 1, 6, 7 };
+		for (int i = 0; i < 4; i++) SW(G(rr[i]), R_S0, OFF(gprx) + 4 * rr[i]);
+		jit_li(jb, R_A1, (u32) hi);
+		ADDI(R_A2, R_ZERO, PD_SG(u));
+		ADDI(R_A3, R_ZERO, 0);
+		ADDI(R_A4, R_ZERO, 0);
+		ADDI(R_A5, R_ZERO, 0);
+		jit_call(c, (const void *) fast_rep);
+		for (int i = 1; i < 4; i++) LW(G(rr[i]), R_S0, OFF(gprx) + 4 * rr[i]);
+		jit_exit_if(c, BEQ, R_A0, R_ZERO);
+		return true;
+	}
 	/* ALU: add or adc sbb and sub xor cmp test, each rr rm mr ri mi x b w d */
 	if (hi >= PD_add_rrb && hi <= PD_test_mid) {
 		const int a = (hi - PD_add_rrb) / 15, f = (hi - PD_add_rrb) % 15 / 3, sz = 1 << ((hi - PD_add_rrb) % 3);
@@ -1938,7 +1997,7 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
  * frame, the pointers the code keeps, the guest's registers, then the block's code: a2), the jumps */
 static bool jit_shared(void)
 {
-	struct jit_buf eb = { jit_code, jit_code + 512, false }, *jb = &eb;
+	struct jit_buf eb = { jit_code, jit_code + 1024, false }, *jb = &eb;   /* (they take a few hundred) */
 	jit_exit = jb->p;
 	SW(R_S6, R_S5, RUN(steps));
 	for (int r = 0; r < 8; r++) SW(jit_greg[r], R_S0, OFF(gprx) + 4 * r);

@@ -147,6 +147,7 @@ static struct pd_block *pd_cur;    /* the block running (a global: no register f
 	X(clc) X(stc) X(cmc) X(cld) X(std) X(leavew) X(leaved) \
 	X(loop16) X(loop32) X(loope16) X(loope32) X(loopne16) X(loopne32) X(jcxz16) X(jcxz32) \
 	PD_S3(X, lods16) PD_S3(X, lods32) PD_S3(X, stos16) PD_S3(X, stos32) PD_S3(X, movs16) PD_S3(X, movs32) \
+	PD_S3(X, rstos16) PD_S3(X, rstos32) PD_S3(X, rmovs16) PD_S3(X, rmovs32) \
 	PD_S3(X, in_i) PD_S3(X, in_dx) PD_S3(X, out_i) PD_S3(X, out_dx) \
 	X(push_sw) X(push_sd) X(pop_sw) X(pop_sd) X(mov_sr) X(mov_sm) X(mov_rs) X(mov_ms) \
 	X(lesw) X(lesd) X(enterw) X(enterd) X(pushaw) X(pushad) X(popaw) X(popad) X(pop_mw) X(pop_md) \
@@ -166,6 +167,7 @@ _Static_assert(PD_N <= 65536, "a uop's op in 16 bits");
 static inline bool pd_linked(unsigned op)
 {
 	return op == PD_end || op == PD_classic || (op >= PD_loop16 && op <= PD_jcxz32) ||
+	       (op >= PD_rstos16b && op <= PD_rmovs32d) ||   /* (as pd_classic when fast_rep can't) */
 	       (op >= PD_j16_0 && op <= PD_calli_md);
 }
 
@@ -263,6 +265,104 @@ static void fast_ram_written(uint32_t addr, uint32_t n)
 }
 void cpu_ram_written(uint32_t addr, uint32_t n) { fast_ram_written(addr, n); }
 
+static inline u8 *fast_rep_ptr(CPUI386 *cpu, uword lin, int n, int wr)
+{
+	struct ftlb_entry *e = &ftlb[(lin >> 12) & (FTLB_N - 1)];
+	if ((wr ? e->wtag : e->rtag) == (lin + n - 1) >> 12)
+		return (u8 *) (uintptr_t) (lin + e->delta);
+	return ftlb_miss(cpu, lin, n, wr);
+}
+
+/* REP STOS, REP MOVS (op PD_rstos16b ... PD_rmovs32d; sg MOVS's source) in RAM, as fast_ops.h's: a page's part
+ * at a time. 1: done; 0: not all (a null segment, a page not in the TLB or not RAM, misaligned elements, a
+ * 16-bit offset wrapping; and for the recompiler, cur NULL, a line with blocks' code), the registers as far as
+ * it got: fast_ops.h's then (the uop as pd_classic), which takes any of those. A uop's store to a line with
+ * blocks' code marks them, cur's own leaving it after u (pd_wrote). */
+static int fast_rep(CPUI386 *cpu, int op, int sg, unsigned nullsegs, struct pd_block *cur, const struct pd_uop *u)
+{
+	const int k = op - PD_rstos16b, movs = k >= 6, a16 = k % 6 < 3, n = 1 << (k % 3);
+	const int dir = (cpu->flags & DF) ? -n : n;
+	const uword amask = a16 ? 0xffff : 0xffffffff;
+	if (nullsegs & ((1u << SEG_ES) | (movs ? 1u << sg : 0)))
+		return 0;
+	const u32 v = cpu->gprx[0].r32;
+	for (;;) {
+		const uword cx = cpu->gprx[1].r32 & amask;
+		if (!cx)
+			return 1;
+		const uword si = cpu->gprx[6].r32 & amask, di = cpu->gprx[7].r32 & amask;
+		const uword ld = cpu->seg[SEG_ES].base + di, ls = movs ? cpu->seg[sg].base + si : 0;
+		if ((ld | ls) & (n - 1))
+			return 0;
+		/* elements in both pages from there, in the direction */
+		uword cnt = cx, c = dir > 0 ? (0x1000 - (ld & 0xfff)) / n : (ld & 0xfff) / n + 1;
+		if (c < cnt) cnt = c;
+		if (movs) {
+			c = dir > 0 ? (0x1000 - (ls & 0xfff)) / n : (ls & 0xfff) / n + 1;
+			if (c < cnt) cnt = c;
+		}
+		const uword hi = movs && si > di ? si : di, lo = movs && si < di ? si : di;
+		if (a16 && (dir > 0 ? hi + cnt * n > 0x10000 : lo < (cnt - 1) * n))
+			return 0;
+		u8 *const s = movs ? fast_rep_ptr(cpu, ls, n, 0) : NULL;
+		if (movs && !s)
+			return 0;
+		u8 *const d = fast_rep_ptr(cpu, ld, n, 1);
+		if (!d)
+			return 0;
+		const uword len = cnt * n;
+		u8 *const d0 = dir > 0 ? d : d - (len - n);
+		const uword a = (uword) (d0 - cpu->phys_mem);
+		if (a < pd_ram) {   /* (the part is in one page: its lines with code are bits of one word) */
+			const unsigned l0 = (a >> 7) & 31, l1 = ((a + len - 1) >> 7) & 31;
+			const u32 lines = pd_codeln[a >> 12] >> l0 & (u32) (((uint64_t) 2 << (l1 - l0)) - 1);
+			if (lines) {
+				if (!cur)
+					return 0;
+				for (unsigned l = l0; l <= l1; l++)
+					if (lines >> (l - l0) & 1) {
+						const uword b0 = (a & ~0xfffu) + (l << 7), e0 = b0 + 128;
+						const uword wlo = b0 > a ? b0 : a, whi = e0 < a + len ? e0 : a + len;
+						pd_wrote(wlo, whi - wlo, cur, u, pd_phys);
+					}
+			}
+		}
+		if (movs) {
+			const u8 *const s0 = dir > 0 ? s : s - (len - n);
+			if (dir > 0 && (d0 + len <= s0 || d0 >= s0 + len)) {
+				FMEMCPY(d0, s0, len);
+			} else {
+				const u8 *p = s;
+				u8 *q = d;
+				for (uword i = 0; i < cnt; i++, p += dir, q += dir) {
+					if (n == 1) *q = *p;
+					else if (n == 2) *(u16a *) q = *(const u16a *) p;
+					else *(u32a *) q = *(const u32a *) p;
+				}
+			}
+		} else if (n == 1 && dir > 0) {
+			FMEMSET(d0, v, len);
+		} else {
+			u8 *q = d;
+			for (uword i = 0; i < cnt; i++, q += dir) {
+				if (n == 1) *q = v;
+				else if (n == 2) *(u16a *) q = v;
+				else *(u32a *) q = v;
+			}
+		}
+		const uword step = (uword) ((sword) dir * (sword) cnt);
+		if (a16) {
+			if (movs) cpu->gprx[6].r16 = si + step;
+			cpu->gprx[7].r16 = di + step;
+			cpu->gprx[1].r16 = cx - cnt;
+		} else {
+			if (movs) cpu->gprx[6].r32 = si + step;
+			cpu->gprx[7].r32 = di + step;
+			cpu->gprx[1].r32 = cx - cnt;
+		}
+	}
+}
+
 static inline unsigned pd_hash_of(const u8 *host) { return ((uintptr_t) host ^ ((uintptr_t) host >> 13)) & (PD_HASH - 1); }
 
 /* is the block's code unchanged? */
@@ -332,11 +432,12 @@ static const u8 *pd_ea(const u8 *p, u8 m, bool a16, int sgo, struct pd_uop *u)
  * *stop: the block ends after it. */
 static const u8 *pd_one(const u8 *p, bool code16, struct pd_uop *u, int *hi, bool *stop)
 {
-	bool o16 = code16, a16 = code16;
+	bool o16 = code16, a16 = code16, rep = false;
 	int sgo = -1, npfx = 0;
 	for (;; p++, npfx++) {
 		if (npfx > 3) return NULL;
 		switch (*p) {
+		case 0xf3: rep = true; continue;   /* (MOVS STOS only) */
 		case 0x66: o16 = !code16; continue;
 		case 0x67: a16 = !code16; continue;
 		case 0x26: sgo = SEG_ES; continue;
@@ -350,6 +451,7 @@ static const u8 *pd_one(const u8 *p, bool code16, struct pd_uop *u, int *hi, boo
 	}
 	const int sv = o16 ? 1 : 2;   // operand size index: b w d
 	u8 op = *p++;
+	if (rep && (op & 0xfe) != 0xa4 && (op & 0xfe) != 0xaa) return NULL;
 	u8 m;
 	*stop = false;
 	u->link = PD_NOLINK;   /* (an immediate's place but in jumps: pd_linked) */
@@ -502,10 +604,12 @@ static const u8 *pd_one(const u8 *p, bool code16, struct pd_uop *u, int *hi, boo
 		*hi = (op & 2 ? PD_mov_mrb : PD_mov_rmb) + sz;
 		return p;
 	}
-	case 0xa4: case 0xa5: case 0xaa: case 0xab: case 0xac: case 0xad: {   // MOVS STOS LODS without REP
+	case 0xa4: case 0xa5: case 0xaa: case 0xab: case 0xac: case 0xad: {   // MOVS STOS LODS, REP MOVS STOS
 		const int sz = op & 1 ? sv : 0;
 		u->sa = sgo >= 0 ? sgo : SEG_DS;
-		*hi = (op >= 0xac ? PD_lods16b : op >= 0xaa ? PD_stos16b : PD_movs16b) + (a16 ? 0 : 3) + sz;
+		u->r = 0;   /* (REP's: pd_classic's when fast_rep can't) */
+		if (rep) *hi = (op >= 0xaa ? PD_rstos16b : PD_rmovs16b) + (a16 ? 0 : 3) + sz;
+		else *hi = (op >= 0xac ? PD_lods16b : op >= 0xaa ? PD_stos16b : PD_movs16b) + (a16 ? 0 : 3) + sz;
 		return p;
 	}
 	case 0xe4 ... 0xe7: case 0xec ... 0xef: {   // IN, OUT

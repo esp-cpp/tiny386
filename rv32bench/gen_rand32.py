@@ -21,7 +21,8 @@ rnd = random.Random(seed)
 # the machine the body runs in (by the seed, or named: flat, or any of seg stack16 paging joined by +):
 #  seg: its own GDT, DS ES based at 0x1000, SS at 0x2000, FS GS null; segment overrides on memory operands
 #  stack16: SS a 16-bit stack (SP), based at 0x70000
-#  paging: 4 KB pages, the data buffer's linear pages on other physical pages (0x500000)
+#  paging: 4 KB pages, the data buffer's linear pages on other physical pages (0x500000); with codemap (even
+#     seeds, or named) the program's pages after its first too (0x600000, in reverse order), the originals HLT
 #  code16: the body is 16-bit code (CS based at the program), SS and ES a 16-bit segment at the buffer (BP 0),
 #     16-bit addressing ([bp+d], [bp+si+d]), 16-bit pushes, CALL RET LOOP JCXZ (code16 leaves out seg, stack16)
 if env == 'random':
@@ -30,6 +31,8 @@ else:
     ENV = set(env.split('+')) - {'flat'}
 if 'code16' in ENV:
     ENV -= {'seg', 'stack16'}
+CODEMAP = 'paging' in ENV and ('codemap' in ENV if env != 'random' else seed % 2 == 0)
+ENV.discard('codemap')
 W16 = 'code16' in ENV
 
 BASE = 0x100000
@@ -81,7 +84,7 @@ def one(depth):
     sz = rnd.choice([1, 2, 4, 4, 4])
     p = size_prefix(sz)
     w = 0 if sz == 1 else 1
-    k = rnd.randrange(38)
+    k = rnd.randrange(39)
     if k == 0:   # mov r, imm
         r = reg_for(sz)
         return p + bytes([(0xb0 if sz == 1 else 0xb8) + r]) + imm(sz), 0
@@ -257,15 +260,36 @@ def one(depth):
         if W16:   # (32-bit addressing: [esp+d8], SP's slots of 2 bytes)
             return b'\x67' + rnd.choice([b'\x8b', b'\x89']) + modrm(1, r, 4) + b'\x24' + bytes([2 * rnd.randrange(depth)]), 0
         return rnd.choice([b'\x8b', b'\x89']) + modrm(1, r, 4) + b'\x24' + bytes([4 * rnd.randrange(depth)]), 0
-    if k == 33:  # LODS STOS MOVS without REP: SI and DI set into the buffer first (DF as it is)
-        op = rnd.choice([0xac, 0xaa, 0xa4]) + w
-        so, do = rnd.randrange(0x100, 0x800), rnd.randrange(0x100, 0x800)
+    if k == 38:  # BT BTS BTR BTC: r,r; r,imm8; [m],r (the offset set first: within 64 bytes); [m],imm8
+        sz = rnd.choice([2, 4])
+        p = size_prefix(sz)
+        op = rnd.choice([0xa3, 0xab, 0xb3, 0xbb])
+        f = rnd.randrange(4)
+        if f == 0:
+            return p + b'\x0f' + bytes([op]) + modrm(3, reg_for(sz), reg_for(sz)), 0
+        if f == 1:
+            return p + b'\x0f\xba' + modrm(3, 4 + (op >> 3 & 3), reg_for(sz)) + bytes([rnd.getrandbits(8)]), 0
+        if f == 2:
+            r = rnd.choice([0, 1, 2, 3, 7])   # (not ESI: memory operands mask it)
+            pre, m = mem_operand(r)
+            return (b'\x66' if W16 else b'') + bytes([0xb8 + r]) + struct.pack('<I', rnd.randrange(0, 0x200)) + \
+                pre + p + b'\x0f' + bytes([op]) + m, 0
+        pre, m = mem_operand(4 + (op >> 3 & 3))
+        return pre + p + b'\x0f\xba' + m + bytes([rnd.getrandbits(8)]), 0
+    if k == 33:  # LODS STOS MOVS: SI and DI set into the buffer first (DF as it is); REP STOS MOVS (half of
+        # them) with ECX up to 40, SI and DI then near the buffer's first page's end too (its part in each page)
+        rep = rnd.random() < 0.5
+        op = rnd.choice([0xaa, 0xa4] if rep else [0xac, 0xaa, 0xa4]) + w
+        far = rep and rnd.random() < 0.5
+        so, do = [rnd.randrange(0xf40, 0x1040) if far else rnd.randrange(0x100, 0x800) for _ in range(2)]
+        cnt = (b'\xb9' + struct.pack('<H' if W16 else '<I', rnd.randrange(0, 41)) + b'\xf3') if rep else b''
         if W16:   # (ES is the buffer's segment: the source through it too)
-            return b'\xbe' + struct.pack('<H', so) + b'\xbf' + struct.pack('<H', do) + \
+            return b'\xbe' + struct.pack('<H', so) + b'\xbf' + struct.pack('<H', do) + cnt + \
                 (b'\x26' if op < 0xaa or op >= 0xac else b'') + p + bytes([op]), 0
         base = BUF - (0x1000 if 'seg' in ENV else 0)   # (DS ES based at 0x1000 with seg)
         over = rnd.choice([b'', b'\x26', b'\x3e']) if op < 0xaa or op >= 0xac else b''
-        return b'\xbe' + struct.pack('<I', base + so) + b'\xbf' + struct.pack('<I', base + do) + over + p + bytes([op]), 0
+        return b'\xbe' + struct.pack('<I', base + so) + b'\xbf' + struct.pack('<I', base + do) + cnt + over + p + \
+            bytes([op]), 0
     if k == 37:  # segment registers (each loaded with its own selector), PUSHF, CLI
         sreg = rnd.choice([0, 3, 4, 5])   # ES DS FS GS
         f = rnd.randrange(8)
@@ -386,6 +410,15 @@ if 'paging' in ENV:
         mov_mem_imm(0x300000 + 4 * i, 0x301003 + 0x1000 * i)
     for i in range(16):
         mov_mem_imm(0x301000 + 4 * (0x200 + i), 0x500003 + 0x1000 * i)
+    if CODEMAP:
+        # (this runs in the program's first page, which stays where it is)
+        for i in range(16):
+            emit(b'\xbe' + struct.pack('<I', BASE + 0x1000 * (i + 1)))      # mov esi, page i + 1
+            emit(b'\xbf' + struct.pack('<I', 0x600000 + 0x1000 * (15 - i)))  # mov edi, its copy
+            emit(b'\xb9' + struct.pack('<I', 1024) + b'\xfc\xf3\xa5')       # mov ecx, 1024; cld; rep movsd
+            mov_mem_imm(0x301000 + 4 * ((BASE >> 12) + 1 + i), 0x600003 + 0x1000 * (15 - i))
+        emit(b'\xbf' + struct.pack('<I', BASE + 0x1000) + b'\xb8' + struct.pack('<I', 0xf4f4f4f4) +
+             b'\xb9' + struct.pack('<I', 16 * 1024) + b'\xf3\xab')        # the originals: HLT (rep stosd)
     emit(b'\xb8' + struct.pack('<I', 0x300000) + b'\x0f\x22\xd8')   # mov eax, 0x300000; mov cr3, eax
     emit(b'\x0f\x20\xc0\x0d\x00\x00\x00\x80\x0f\x22\xc0')     # mov eax, cr0; or eax, 0x80000000; mov cr0, eax
     emit(b'\xeb\x00')                                # jmp $+2
@@ -503,4 +536,6 @@ if W16:
 else:
     struct.pack_into('<I', prog, slot_at, BASE + sub)
 open(out, 'wb').write(prog)
-print(f"{out}: {len(prog)} bytes, seed {seed}, {iterations} iterations of {body_len}, {'+'.join(sorted(ENV)) or 'flat'}")
+assert not CODEMAP or len(prog) <= 17 * 0x1000
+print(f"{out}: {len(prog)} bytes, seed {seed}, {iterations} iterations of {body_len}, "
+      f"{'+'.join(sorted(ENV | ({'codemap'} if CODEMAP else set()))) or 'flat'}")

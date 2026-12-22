@@ -190,6 +190,15 @@ pd_movs##A##SFX: { PD_BEGIN; u8 *s, *d; PD_PTR(s, PD_SG(pu), LI(6), N, 0, pd_slo
 	PD_STR1(32, b, 1, fr8, fw8, fm8, fs8, lreg32, sreg32)
 	PD_STR1(32, w, 2, lreg16, sreg16, fm16, fs16, lreg32, sreg32)
 	PD_STR1(32, d, 4, lreg32, sreg32, fm32, fs32, lreg32, sreg32)
+	// ---- REP STOS MOVS: fast_rep, else as pd_classic (fast_ops.h's, the block left after it)
+#define PD_REPL(n) pd_##n:
+	PD_S3(PD_REPL, rstos16) PD_S3(PD_REPL, rstos32) PD_S3(PD_REPL, rmovs16) PD_S3(PD_REPL, rmovs32) {
+#undef PD_REPL
+	PD_BEGIN;
+#ifndef FAST_VERIFY
+	if (fast_rep(cpu, pu->op, PD_SG(pu), nullsegs, pd_cur, pu)) PD_NEXT;
+#endif
+	goto pd_classic; }
 pd_stos_io: {
 	uword pa = fast_mmio_addr(cpu, mlin, msize, 1);
 	if (pa == (uword) -1) goto pd_slow;
@@ -374,6 +383,11 @@ pd_start:
 			bh = bk->host;
 		}
 		steps = _r.steps;
+		/* (the code may have gone on into another page: jit_slow_stub. Its window and ipd then: both, as the
+		 * same page may be at another linear address) */
+		win_lo = _r.win_lo;
+		win_end = _r.win_lo + _r.win_len;
+		ipd = _r.ipd;
 		if (unlikely(jit_seg_loaded)) {   /* (the code loaded a segment register) */
 			jit_seg_loaded = false;
 			nullsegs = fast_nullsegs(cpu);
