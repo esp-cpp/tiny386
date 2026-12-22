@@ -5317,6 +5317,9 @@ long IRAM_ATTR cpui386_get_cycle(CPUI386 *cpu)
 CPUI386 *cpui386_new(int gen, char *phys_mem, int64_t phys_mem_size, CPU_CB **cb)
 {
 	CPUI386 *cpu = malloc(sizeof(CPUI386));
+	/* (the fields set below are not all of them: gprx_zero, for one, must be 0. malloc's memory needn't be: on
+	 * the ESP32-P4 it holds whatever was there before) */
+	memset(cpu, 0, sizeof(CPUI386));
 	switch (gen) {
 	case 3: cpu->flags_mask = EFLAGS_MASK_386; break;
 	case 4: cpu->flags_mask = EFLAGS_MASK_486; break;
