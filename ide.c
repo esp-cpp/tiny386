@@ -1985,8 +1985,30 @@ typedef enum {
 
 #define SECTOR_SIZE 512
 
+/* IDE_ENABLE_READ_HANDLE: a disk image's reads on a second, read-only handle, by read(). FatFs seeks without
+ * walking the file's cluster chain from its start (its fast seek) only in files opened so: 4 KB from the middle
+ * of a 500 MB image took 30 ms after a read further on, and take 3. Its writes by write() then: neither handle
+ * keeps sectors (FatFs passes whole ones straight to the card), so a read has what was written before it. */
+#ifdef IDE_ENABLE_READ_HANDLE
+#include <unistd.h>
+/* IDE_DISK_CACHE_KB: and a cache of what was read last, in lines of 32 KB: an SD card takes 3 ms for a read of
+ * 4 KB (Windows 95's paging, mostly) and 5 for one of 32. Writes go to the card at once, and into the lines. */
+#ifdef IDE_DISK_CACHE_KB
+#define DC_LINE 64 /* sectors */
+#define DC_LINES (IDE_DISK_CACHE_KB * 2 / DC_LINE)
+#endif
+#endif
+
 typedef struct BlockDeviceFile {
     FILE *f;
+#ifdef IDE_ENABLE_READ_HANDLE
+    FILE *fr; /* BF_MODE_RW: the reads' (NULL: f's) */
+#ifdef IDE_DISK_CACHE_KB
+    uint8_t *cache;                      /* DC_LINES lines, NULL: none */
+    int32_t cache_line[DC_LINES];        /* the line in each (sector / DC_LINE), -1 none */
+    uint32_t cache_used[DC_LINES], cache_tick;
+#endif
+#endif
     int start_offset;
     int cylinders, heads, sectors;
     int64_t nb_sectors;
@@ -2010,6 +2032,81 @@ static int bf_get_chs(BlockDevice *bs, int *cylinders, int *heads, int *sectors)
 }
 
 //#define DUMP_BLOCK_READ
+
+#ifdef IDE_ENABLE_READ_HANDLE
+/* size bytes at pos, all of them: 0, else -1 */
+static int bf_transfer(int fd, off_t pos, uint8_t *buf, size_t size, int wr)
+{
+    if (lseek(fd, pos, SEEK_SET) != pos)
+        return -1;
+    while (size) {
+        const ssize_t k = wr ? write(fd, buf, size) : read(fd, buf, size);
+        if (k <= 0)
+            return -1;
+        buf += k;
+        size -= k;
+    }
+    return 0;
+}
+#endif
+
+#ifdef IDE_DISK_CACHE_KB
+/* the cache's place for line, or -1 */
+static int dc_find(const BlockDeviceFile *bf, int32_t line)
+{
+    for (int i = 0; i < DC_LINES; i++)
+        if (bf->cache_line[i] == line)
+            return i;
+    return -1;
+}
+
+/* a read by way of the cache: 0, else -1 */
+static int dc_read(BlockDeviceFile *bf, uint64_t sector, uint8_t *buf, int n)
+{
+    while (n) {
+        const int32_t line = sector / DC_LINE;
+        const int at = sector % DC_LINE, k = n < DC_LINE - at ? n : DC_LINE - at;
+        int i = dc_find(bf, line);
+        if (i < 0) {
+            /* (into the place not used for longest; the image may end in the line) */
+            const int64_t left = bf->nb_sectors - (int64_t)line * DC_LINE;
+            i = 0;
+            for (int j = 1; j < DC_LINES; j++)
+                if ((int32_t)(bf->cache_used[j] - bf->cache_used[i]) < 0)
+                    i = j;
+            bf->cache_line[i] = -1;
+            if (left < at + k ||
+                bf_transfer(fileno(bf->fr), bf->start_offset + (off_t)line * DC_LINE * SECTOR_SIZE,
+                            bf->cache + i * DC_LINE * SECTOR_SIZE,
+                            (left < DC_LINE ? left : DC_LINE) * SECTOR_SIZE, 0) < 0)
+                return -1;
+            bf->cache_line[i] = line;
+        }
+        bf->cache_used[i] = ++bf->cache_tick;
+        memcpy(buf, bf->cache + (i * DC_LINE + at) * SECTOR_SIZE, k * SECTOR_SIZE);
+        sector += k;
+        buf += k * SECTOR_SIZE;
+        n -= k;
+    }
+    return 0;
+}
+
+/* sectors were written (ok), or may have been: into the lines that have them, or those are dropped */
+static void dc_written(BlockDeviceFile *bf, uint64_t sector, const uint8_t *buf, int n, int ok)
+{
+    while (n) {
+        const int at = sector % DC_LINE, k = n < DC_LINE - at ? n : DC_LINE - at;
+        const int i = dc_find(bf, sector / DC_LINE);
+        if (i >= 0 && ok)
+            memcpy(bf->cache + (i * DC_LINE + at) * SECTOR_SIZE, buf, k * SECTOR_SIZE);
+        else if (i >= 0)
+            bf->cache_line[i] = -1;
+        sector += k;
+        buf += k * SECTOR_SIZE;
+        n -= k;
+    }
+}
+#endif
 
 static int bf_read_async(BlockDevice *bs,
                          uint64_t sector_num, uint8_t *buf, int n,
@@ -2039,6 +2136,15 @@ static int bf_read_async(BlockDevice *bs,
             sector_num++;
             buf += SECTOR_SIZE;
         }
+#ifdef IDE_ENABLE_READ_HANDLE
+    } else if (bf->fr) {
+#ifdef IDE_DISK_CACHE_KB
+        if (bf->cache && dc_read(bf, sector_num, buf, n) == 0)
+            return 0;
+#endif
+        return bf_transfer(fileno(bf->fr), bf->start_offset + (off_t)sector_num * SECTOR_SIZE,
+                           buf, n * SECTOR_SIZE, 0);
+#endif
     } else {
         fseeko(bf->f, bf->start_offset + sector_num * SECTOR_SIZE, SEEK_SET);
         fread(buf, 1, n * SECTOR_SIZE, bf->f);
@@ -2059,6 +2165,17 @@ static int bf_write_async(BlockDevice *bs,
         ret = -1; /* error */
         break;
     case BF_MODE_RW:
+#ifdef IDE_ENABLE_READ_HANDLE
+        if (bf->fr) {
+            ret = bf_transfer(fileno(bf->f), bf->start_offset + (off_t)sector_num * SECTOR_SIZE,
+                              (uint8_t *)buf, n * SECTOR_SIZE, 1);
+#ifdef IDE_DISK_CACHE_KB
+            if (bf->cache)
+                dc_written(bf, sector_num, buf, n, ret == 0);
+#endif
+            break;
+        }
+#endif
         fseeko(bf->f, bf->start_offset + sector_num * SECTOR_SIZE, SEEK_SET);
         fwrite(buf, 1, n * SECTOR_SIZE, bf->f);
         ret = 0;
@@ -2124,6 +2241,19 @@ static BlockDevice *block_device_init(const char *filename,
     bf->mode = mode;
     bf->nb_sectors = file_size / 512;
     bf->f = f;
+#ifdef IDE_ENABLE_READ_HANDLE
+    if (mode == BF_MODE_RW)
+        bf->fr = fopen(filename, "rb");
+#ifdef IDE_DISK_CACHE_KB
+    if (bf->fr) {
+        /* (at 128: whole cache lines, which the card's DMA can write itself) */
+        uint8_t *mem = malloc(DC_LINES * DC_LINE * SECTOR_SIZE + 127);
+        bf->cache = mem ? (uint8_t *)(((uintptr_t)mem + 127) & ~(uintptr_t)127) : NULL;
+        for (int i = 0; i < DC_LINES; i++)
+            bf->cache_line[i] = -1;
+    }
+#endif
+#endif
     bf->start_offset = start_offset;
 
     if (mode == BF_MODE_SNAPSHOT) {
