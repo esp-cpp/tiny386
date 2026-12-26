@@ -22,6 +22,13 @@ extern int vga_planar_fast;
 void vga_refresh(VGAState *s,
                  SimpleFBDrawFunc *redraw_func, void *opaque, int full_update);
 void vga_picture(VGAState *s, int *x, int *y, int *w, int *h);
+/* the picture, for a host that can show it from there: 16 bits a pixel, or 8 with their colours in palette */
+typedef struct {
+    const void *pixels;
+    const uint16_t *palette; /* 256 colours of 16 bits, or NULL: pixels are 16 bits */
+    int w, h, pitch;         /* pitch: pixels from line to line */
+} VGAPicture;
+int vga_direct(VGAState *s, VGAPicture *p);
 
 void vga_ioport_write(VGAState *s, uint32_t addr, uint32_t val);
 uint32_t vga_ioport_read(VGAState *s, uint32_t addr);

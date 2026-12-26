@@ -107,6 +107,8 @@ struct FBDevice {
 struct VGAState {
     FBDevice *fb_dev;
     int graphic_mode;
+    uint16_t direct_palette[256];   /* vga_direct() */
+    volatile uint8_t font_written;  /* plane 2, the text modes' characters, since the last text picture */
     uint32_t cursor_blink_time;
     int cursor_visible_phase;
     uint32_t retrace_time;
@@ -871,6 +873,12 @@ static void vga_text_refresh(VGAState *s,
     if (!blink)
         blink_changed = 0;
     (void) blink_changed;   /* not looked at with FULL_UPDATE */
+    /* other characters: what is on the screen has the old ones' shapes (a BIOS sets the mode first and then loads
+       them: a picture drawn between the two had what was left there of a graphics mode, and blanks kept it) */
+    if (s->font_written) {
+        s->font_written = 0;
+        full_update = 1;
+    }
 
     vga_ram = s->vga_ram;
 
@@ -1703,6 +1711,47 @@ void vga_picture(VGAState *s, int *x, int *y, int *w, int *h)
     *h = s->pic_h;
 }
 
+/* The picture right in video memory, when a host that takes pictures of 16 bits a pixel, and of 8 with a palette, can
+   show it from there: the VBE modes of 8 and 16 bits. Returns 1 and the picture (its size at most the frame buffer's).
+   Instead of vga_refresh(), whose copy goes through the memory's caches twice; the frame buffer has an old picture
+   then, which the next vga_refresh() clears. */
+int vga_direct(VGAState *s, VGAPicture *p)
+{
+#if BPP == 16
+    const int bpp = s->vbe_regs[VBE_DISPI_INDEX_BPP];
+    if (!(s->ar_index & 0x20) || !(s->gr[0x06] & 1) || !vbe_enabled(s) || (bpp != 8 && bpp != 16))
+        return 0;
+    /* (packed pixels, each line once, lines one after the other) */
+    if (((s->gr[0x05] >> 5) & 3) < 2 || (s->cr[0x09] & 0x9f) || (s->cr[0x17] & 3) != 3)
+        return 0;
+    int w = (s->cr[0x01] + 1) * 8;
+    int h = (s->cr[0x12] | ((s->cr[0x07] & 0x02) << 7) | ((s->cr[0x07] & 0x40) << 3)) + 1;
+    if (w > s->fb_dev->width)
+        w = s->fb_dev->width;
+    if (h > s->fb_dev->height)
+        h = s->fb_dev->height;
+    const uint32_t line = s->vbe_line_offset, bytes = bpp / 8;
+    const uint64_t from = 4 * (uint64_t)s->vbe_start_addr;
+    if (line % bytes || line < bytes * w || from + (uint64_t)line * (h - 1) + bytes * w > (uint64_t)s->vga_ram_size)
+        return 0;
+    if (bpp == 8) {
+        uint32_t palette[256];
+        update_palette256(s, palette);
+        for (int i = 0; i < 256; i++)
+            s->direct_palette[i] = palette[i];
+    }
+    s->graphic_mode = 3; /* (none of vga_refresh()'s: it starts afresh) */
+    p->pixels = s->vga_ram + from;
+    p->palette = bpp == 8 ? s->direct_palette : NULL;
+    p->w = w;
+    p->h = h;
+    p->pitch = line / bytes;
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 void vga_refresh(VGAState *s,
                  SimpleFBDrawFunc *redraw_func, void *opaque, int full_update)
 {
@@ -2389,6 +2438,8 @@ void IRAM_ATTR vga_mem_write(VGAState *s, uint32_t addr, uint8_t val8)
                 return;
             }
             s->vga_ram[addr] = val;
+            if (plane == 2)
+                s->font_written = 1;
             if (s->vga_text_ops && s->graphic_mode == 1 && !s->term_refresh) {
                 int width = (s->cr[0x01] + 1);
                 uint32_t start_addr = s->cr[0x0d] | (s->cr[0x0c] << 8);
@@ -2469,7 +2520,8 @@ void IRAM_ATTR vga_mem_write(VGAState *s, uint32_t addr, uint8_t val8)
     do_write:
         /* mask data according to sr[2] */
         mask = s->sr[VGA_SEQ_PLANE_WRITE];
-//        s->plane_updated |= mask; /* only used to detect font change */
+        if (mask & 4)
+            s->font_written = 1;
         write_mask = mask16[mask];
         if (addr * sizeof(uint32_t) >= s->vga_ram_size) {
             return;
