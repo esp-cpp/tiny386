@@ -5,6 +5,7 @@ Each stores its result and halts; run.sh's EXTRA=DUMP=<address> prints it:
   cr2    code there, the next page not present (never touched): CR2 as it was:    DUMP=2228224  12345678
   repio  an overlapping REP MOVSD's element half in RAM, half not (the half):     DUMP=753664   00009090
   sti    STI last in its block, then HLT, one-shot interrupts (a lost one hangs): DUMP=2228224  0000600d
+  jumps  jumps alone in their blocks (after a JECXZ, chained, through a table, a RET): DUMP=2228224  0000ac00 00001388
 """
 import struct, sys
 BASE, RES = 0x100000, 0x220000
@@ -49,6 +50,34 @@ if test == 'smc':          # EDX = 1 + ... + 1000's low bytes: each MOV BL,imm8 
     e(b'\xa2' + I(BASE + 0x2ff8)); e(b'\xb3\x00\x01\xda')    # mov [imm], al; mov bl, imm; add edx, ebx
     assert pos == BASE + 0x2ffb
     jmp(back)
+elif test == 'jumps':      # EDX: 8 a turn, and the last of a list's 100 elements; EBX: the turns
+    paging()
+    LIST, TABLE = 0x240000, 0x230000
+    order = [(i * 37) % 100 for i in range(100)]
+    for i in range(100): st(LIST + 64 * order[i], LIST + 64 * order[i + 1] if i < 99 else 0)
+    mov(EDX, 0); mov(ESI, 5000); mov(EBX, 0)
+    over = pos; e(b'\xe9' + I(0))
+    # F (called through T, a JMP [TABLE] alone): add edx, 3; ret.  P: push R; ret -> R: add edx, 5; jmp out
+    F = pos; e(b'\x83\xc2\x03\xc3')
+    T = pos; e(b'\xff\x25' + I(TABLE))
+    C3 = pos; hole = pos + 1; e(b'\xe9' + I(0))
+    C2 = pos; jmp(C3)
+    C1 = pos; jmp(C2)
+    here = pos; at(over); jmp(here); at(here)
+    st(TABLE, F)
+    turn = pos
+    call(T)
+    push = pos; e(b'\x68' + I(0)); e(b'\xc3')
+    R = pos; at(push); e(b'\x68' + I(R)); at(R)
+    e(b'\x83\xc2\x05'); jmp(C1)
+    land = pos; at(hole - 1); jmp(land); at(land)
+    mov(ECX, LIST + 64 * order[0]); e(b'\x55')          # (push ebp)
+    L = pos
+    e(b'\x89\xcd\x8b\x09')                             # mov ebp, ecx; mov ecx, [ecx]
+    e(b'\xe3\x05'); jmp(L)                              # jecxz past the jmp
+    e(b'\x89\xef\x5d')                                 # mov edi, ebp; pop ebp
+    e(b'\x81\xe7' + I(0xffff)); e(b'\x43\x4e'); jcc(5, turn)   # and edi, 0xffff; inc ebx; dec esi
+    e(b'\x01\xfa'); done([EDX, EBX])
 elif test == 'cr2':        # CR2 as it was: the code before the page that isn't there never touches it
     paging([BASE + 0x4000])
     mov(EAX, 0x12345678); e(b'\x0f\x22\xd0')
