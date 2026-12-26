@@ -2498,7 +2498,9 @@ static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintpt
 		    (c.head.n && (uintptr_t) jb->p - (uintptr_t) head > 2560))
 			jit_cold_flush(&c, !c.dead);
 	}
-	if (done < 2 || jb->full || jit_imm_bad) return;   /* (too little for a call to be worth it) */
+	/* (one uop is too little for a call to be worth it, unless it's a jump: the code goes on in the next block's.
+	 * A JMP alone, after a JCXZ or in a DLL's import table, else took each turn of a loop out to fast_exec) */
+	if (done < (c.dead ? 1 : 2) || jb->full || jit_imm_bad) return;
 	if (!c.dead) {
 		c.k = k;
 		jit_flush(&c);
