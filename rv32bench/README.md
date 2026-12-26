@@ -23,3 +23,7 @@ element across into something else than RAM), each with the result expected.
 It prints the RAM's and the frame's hashes at the end (the RAM without 0xa0000-0x100000,
 where tiny386 keeps its own structures), and with -DFAST_JIT the recompiler's counts.
 Timings under QEMU say little about a chip: its fence.i drops QEMU's translations.
+
+The disk image: `disktest.sh` runs ide.c's reads and writes (its read handle and cache, `IDE_ENABLE_READ_HANDLE` and
+`IDE_DISK_CACHE_KB`) against a plain copy of the image, 400,000 random ones on each of two images, some of which the
+"card" fails. It prints how many gave wrong bytes: 0.
