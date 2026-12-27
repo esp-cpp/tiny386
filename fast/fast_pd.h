@@ -170,7 +170,8 @@ static struct pd_block *pd_cur;    /* the block running (a global: no register f
 	PD_BT(X, bt) PD_BT(X, bts) PD_BT(X, btr) PD_BT(X, btc) \
 	PD_J16(X, j16_) PD_J16(X, j32_) X(jmp16) X(jmp32) X(call16) X(call32) \
 	X(ret16) X(ret32) X(reti16) X(reti32) \
-	X(jmpi_rw) X(jmpi_rd) X(jmpi_mw) X(jmpi_md) X(calli_rw) X(calli_rd) X(calli_mw) X(calli_md) PD_X87(X)
+	X(jmpi_rw) X(jmpi_rd) X(jmpi_mw) X(jmpi_md) X(calli_rw) X(calli_rd) X(calli_mw) X(calli_md) \
+	X(callf16) X(callf32) X(jmpf16) X(jmpf32) X(callfm16) X(callfm32) X(jmpfm16) X(jmpfm32) X(retf16) X(retf32) PD_X87(X)
 #define PD_ENUM(n) PD_##n,
 enum { PD_LIST(PD_ENUM) PD_N };
 #undef PD_ENUM
@@ -179,6 +180,9 @@ _Static_assert(PD_N <= 65536, "a uop's op in 16 bits");
 /* uops with a link slot (in i's place): those that may go on to another block */
 #ifndef PD_REP
 #define PD_REP 1   /* REP STOS, REP MOVS as uops (0: pd_classic's, fast_ops.h's: the difftests' reference for them) */
+#endif
+#ifndef PD_FAR
+#define PD_FAR 1   /* far CALL, JMP, RETF as uops (0: as PD_REP's) */
 #endif
 #ifndef PD_STI_POPF
 #define PD_STI_POPF 1   /* STI, POPF as uops (0: as PD_REP's) */
@@ -189,7 +193,7 @@ static inline bool pd_linked(unsigned op)
 	return op == PD_end || op == PD_classic || (op >= PD_loop16 && op <= PD_jcxz32) ||
 	       (op >= PD_rstos16b && op <= PD_rmovs32d) ||   /* (as pd_classic when fast_rep can't) */
 	       op == PD_sti || op == PD_popfw || op == PD_popfd ||   /* (as pd_classic when an interrupt waits) */
-	       (op >= PD_j16_0 && op <= PD_calli_md);
+	       (op >= PD_j16_0 && op <= PD_retf32);   /* (the far ones: as pd_classic when they do more than a jump) */
 }
 
 #ifdef FAST_JIT
@@ -788,6 +792,24 @@ static const u8 *pd_one(const u8 *p, bool code16, struct pd_uop *u, int *hi, boo
 		u->i = IMM(sz);
 		return p;
 	}
+	case 0x9a: case 0xea:   // CALL, JMP far: the selector in b and x (r and rm are pd_classic's)
+		if (!PD_FAR) return NULL;
+		u->d = o16 ? *(u16a *) p : *(u32a *) p;
+		p += o16 ? 2 : 4;
+		u->r = u->rm = 0;
+		u->b = p[0];
+		u->x = p[1];
+		p += 2;
+		*hi = (op == 0x9a ? PD_callf16 : PD_jmpf16) + !o16;
+		*stop = true;
+		return p;
+	case 0xca: case 0xcb:   // RETF (imm16)
+		if (!PD_FAR) return NULL;
+		u->r = u->rm = 0;
+		u->d = op == 0xca ? (p += 2, *(u16a *) (p - 2)) : 0;
+		*hi = o16 ? PD_retf16 : PD_retf32;
+		*stop = true;
+		return p;
 	case 0xe8: case 0xe9: case 0xeb:   // CALL, JMP rel
 		if (o16 != code16) return NULL;
 		u->d = op == 0xeb ? (u32) (s32) (s8) *p++ : o16 ? (u32) (s32) (s16) *(u16a *) p : *(u32a *) p;
@@ -836,6 +858,12 @@ static const u8 *pd_one(const u8 *p, bool code16, struct pd_uop *u, int *hi, boo
 		switch (u->r) {
 		case 0: *hi = (mem ? PD_inc_mb : PD_inc_rb) + sz; return p;
 		case 1: *hi = (mem ? PD_dec_mb : PD_dec_rb) + sz; return p;
+		}
+		if (op == 0xff && (u->r == 3 || u->r == 5) && mem && PD_FAR) {   /* far, through memory */
+			*hi = (u->r == 3 ? PD_callfm16 : PD_jmpfm16) + !o16;
+			u->r = u->rm = 0;
+			*stop = true;
+			return p;
 		}
 		if (op == 0xfe || o16 != code16) { p = NULL; break; }
 		switch (u->r) {

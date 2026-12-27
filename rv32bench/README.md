@@ -24,6 +24,9 @@ element across into something else than RAM), each with the result expected.
 random data, counts and places: a build with `-DFAST_KNOWN=0` and one without must end with the same RAM and registers.
 The loops' code isn't here (it is theirs): loops.bin is made from your own copies.
 
+`gen_far32.py <seed>` makes far calls, jumps and returns of all kinds in ring 0 and 3, to good and bad code segments that
+change meanwhile: a build with `-DPD_FAR=0` and one without must end with the same RAM, sum and count of instructions.
+
 It prints the RAM's and the frame's hashes at the end (the RAM without 0xa0000-0x100000,
 where tiny386 keeps its own structures), and with -DFAST_JIT the recompiler's counts.
 Timings under QEMU say little about a chip: its fence.i drops QEMU's translations.

@@ -36,6 +36,9 @@ patch('FK_PTR_DRAW', 6, WORDS + 0x100)
 
 mov(ESP, STACK)
 for p, v in ((0x21, 0xff), (0xa1, 0xff)): e(bytes([0xb0, v, 0xe6, p]))
+# the text's cursor off (CRTC 0Ah), and no blinking characters (AR10h bit 3): they are as the run's length has them
+e(b'\x66\xba\xd4\x03\x66\xb8\x0a\x20\x66\xef')
+e(b'\x66\xba\xda\x03\xec\x66\xba\xc0\x03\xb0\x30\xee\xb0\x04\xee')
 over = pos; e(b'\xe9' + I(0))
 code, names = {}, [n for n in L if n != 'FK_AM_TIMER' and (not only or n in only)]
 for i, n in enumerate(L):
@@ -70,7 +73,7 @@ st(GDT + 0x110, 0x3f | (GDT & 0xffff) << 16); st(GDT + 0x114, GDT >> 16)
 e(b'\x0f\x01\x15' + I(GDT + 0x110))                                # lgdt
 e(b'\xea' + I(pos + 7) + b'\x30\x00')                              # jmp 30:next
 FLAT = b'\x66\xb8\x38\x00\x8e\xd8\x8e\xc0'                         # ds es = 38
-e(FLAT + b'\x8e\xd0')
+e(FLAT + b'\x8e\xd0\x8e\xe0\x8e\xe8')                                # (ss, fs, gs too)
 # random data (32 bits: also some too large for 16, and small ones)
 def fill(a, n, salt, sh):
     mov(EDI, a); mov(ECX, n); mov(EAX, (seed * 2654435761 ^ salt) | 1)
@@ -137,6 +140,16 @@ for k in range(rounds):
         e(b'\xbf' + I(src) + b'\xb9' + I(n)); j = pos; e(b'\xf6\x07\x03\x75\x03\xc6\x07\x00\x47\x49\x75\xf4')   # every 4th none
         regs[ESI], regs[EDI], regs[EBP] = src, dst, (rnd.choice([DATA + 0xc000, dst + 0x3000]) + rnd.randrange(0x800)) & ~1
         regs[EDX] = regs[EDX] & 0xffff0000 | n; regs[ECX] = regs[ECX] & 0xffff0000 | rnd.choice([0, 0x4000, 0xffff, 0x8000]); regs[EBX] = 0xff
+    elif name == 'FK_COPY8':
+        src, dst, n = place(1, 1, min(n, 0xffff)); x = rnd.choice([0, 0, rnd.randrange(0, 40), n, n + 3, 0xfffffffe]); a, c, d0 = (rnd.randrange(0x5000) for _ in range(3))
+        bp = regs[EBP] = STACK - 0x800 + 4 * rnd.randrange(64) if rnd.random() < .8 else STACK - 0x1000 + rnd.randrange(-0x40, 0x40)
+        h = WORDS + 0x300 + rnd.randrange(64); sp = STACK - 0x1200
+        for q, v in ((-0x18, x), (-0x10, a), (-8, c), (-4, h), (0xc, src - c - d0), (0x28, d0)): st(bp + q, v)
+        stw(h + 8, n); st(h + 0x21, dst - a)
+    elif name == 'FK_XLAT8':
+        src, dst, n = place(8, 8, min(n, 400)); t = TABLE + 0x100 * rnd.randrange(1, 14); fill(t, 64, 99 + k, 0)
+        if rnd.random() < .1: dst = t + rnd.randrange(-300, 300)
+        regs[ESI], regs[EDI], regs[ECX], regs[EBX], regs[EDX] = src, dst, max(n, 1), t | rnd.randrange(256), (t if rnd.random() < .9 else t + 0x100) | rnd.randrange(256)
     elif name == 'FK_SB_WAIT':
         regs[EBP] = sp + 0x40; st(sp + 0x38, rnd.choice([0, 0xfffd, 0xfffe, 0xff00, 5]) if rnd.random() < .9 else 0xf000)
     if bits == 32:
@@ -157,6 +170,7 @@ for k in range(rounds):
     e(b'\x25' + I(0x8d5))
     for r in (EAX, ECX, EDX, EBX, EBP, ESI, EDI):
         e(b'\xc1\x05' + I(RES) + b'\x05'); e(bytes([0x01, 0x05 | r << 3]) + I(RES))   # rol [res], 5; add [res], r
+mov(ECX, 1500000); e(b'\x49\x75\xfd')                             # (the last frame: with all that went to the VGA)
 e(b'\xfa\xf4\xeb\xfd')
 assert pos < BASE + 0x40000
 open(out, 'wb').write(img)

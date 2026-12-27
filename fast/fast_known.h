@@ -7,7 +7,9 @@
  *  - GDI's nearest colour of a palette, all of whose entries it compares, for each colour of a picture shown;
  *  - DIBENG's way through a run-length encoded picture to its first line drawn;
  *  - VMDISP9x's pointer: what is under it kept, drawn over, put back, for each picture drawn;
- *  - Golf's rows of a scaled picture (its trees) with a depth for each pixel.
+ *  - Golf's rows of a scaled picture (its trees) with a depth for each pixel, and its copy of the picture behind the
+ *    golfer, a byte at a time by 20 instructions;
+ *  - DIBENG's copy of a picture through a table of colours.
  *
  * pd_decode puts a PD_known uop before the uops of a block that starts such a loop (its bytes compared: length and
  * hash). It does whole turns of the loop, all but the last at most, and leaves the registers and memory as those turns
@@ -30,7 +32,8 @@
 #define FK_MOST 236        /* bytes, the longest */
 
 enum { FK_AM_TIMER, FK_U8_S16, FK_S16_S32, FK_S16_ADD, FK_MONO2, FK_CLIP16, FK_TWICE8, FK_TWICE16, FK_ADPCM, FK_COLOR10,
-       FK_COLOR4, FK_RLE_SKIP, FK_PTR_SAVE, FK_PTR_BACK, FK_PTR_DRAW, FK_SPRITE, FK_SB_WAIT, FK_N };
+       FK_COLOR4, FK_RLE_SKIP, FK_PTR_SAVE, FK_PTR_BACK, FK_PTR_DRAW, FK_SPRITE, FK_SB_WAIT,
+       FK_COPY8, FK_XLAT8, FK_N };
 /* the first 4 bytes, the hash of all len; at skip (not 0): 4 bytes of an address, any */
 static const struct { u32 first, hash; u8 len, code16, skip[2]; } fk_list[FK_N] = {
 	[FK_AM_TIMER] = { 0x00bcab8d, 0x8906966e, 32, 0, { 0, 0 } },
@@ -50,6 +53,8 @@ static const struct { u32 first, hash; u8 len, code16, skip[2]; } fk_list[FK_N] 
 	[FK_PTR_DRAW] = { 0x1e7cc085, 0xdc301306, 42, 0, { 6, 0 } },
 	[FK_SPRITE] = { 0x001d0366, 0x806ccc76, 147, 0, { 0, 0 } },
 	[FK_SB_WAIT] = { 0x81f845ff, 0x1616eacf, 12, 0, { 0, 0 } },
+	[FK_COPY8] = { 0x8be845ff, 0x99440187, 56, 0, { 0, 0 } },
+	[FK_XLAT8] = { 0x8a068b65, 0x5470e16f, 67, 0, { 0, 0 } },
 };
 static u8 fk_code[FK_N][FK_MOST];   /* a loop's bytes, once found */
 static bool fk_have[FK_N];
@@ -441,6 +446,55 @@ static void fk_sprite(CPUI386 *cpu, const u8 *code)
 	*ebp += 2 * o;
 }
 
+/* ---- a row of a picture copied, x at ebp - 0x18, to the width: the word at [ebp - 4] + 8 */
+static void fk_copy8(CPUI386 *cpu)
+{
+	FK_REGS;
+	const uword sp = ss + *ebp - 0x18;
+	u8 *const f = fk_fit(sp, 0x44) ? fk_wr(cpu, sp, 4) : NULL;
+	if (!f) return;
+	const u32 pic = *(u32a *) (f + 0x14), x = *(u32a *) f + 1;
+	const u8 *const h = fk_fit(ds + pic, 0x25) ? fk_rd(cpu, ds + pic) : NULL;
+	if (!h) return;
+	const sword left = (sword) (*(const u16a *) (h + 8) - x);
+	if ((sword) x < 0 || left <= 0) return;
+	const u32 from = *(u32a *) (f + 0x10) + *(u32a *) (f + 0x40) + x, to = *(u32a *) (f + 8) + x, base = *(const u32a *) (h + 0x21);
+	const uword ls = ds + from + *(u32a *) (f + 0x24), ld = ds + to + base;
+	const u32 k = fk_min(left, fk_min(fk_fit(ls, 1), fk_fit(ld, 1)));
+	const u8 *const s = fk_rd(cpu, ls);
+	u8 *const d = s ? fk_wr(cpu, ld, k) : NULL;
+	if (!d || !fk_apart(d, k, f, 0x44) || !fk_apart(d, k, h, 0x25)) return;
+	if (fk_apart(d, k, s, k)) memcpy(d, s, k);
+	else for (u32 i = 0; i < k; i++) d[i] = s[i];
+	*(u32a *) f = x + k - 1;
+	*eax = ((from + k - 1) & ~0xffu) | d[k - 1];
+	*ecx = to + k - 1;
+	*edx = base;
+}
+
+/* ---- pixels at gs:esi, 8 a turn, through the 256 colours at ebx (edx: the same), to es:edi */
+static void fk_xlat8(CPUI386 *cpu)
+{
+	FK_REGS;
+	const uword ls = cpu->seg[SEG_GS].base + *esi, ld = cpu->seg[SEG_ES].base + *edi, lt = ds + (*ebx & ~0xffu);
+	if ((*ebx ^ *edx) >> 8 || !fk_fit(lt, 256) || (fast_nullsegs(cpu) & (1u << SEG_ES | 1u << SEG_GS | 1u << SEG_DS))) return;
+	const u32 k = fk_min(*ecx - 1, fk_min(fk_fit(ls, 8), fk_fit(ld, 8)));
+	if (!k) return;
+	const u8 *s = fk_rd(cpu, ls), *const t = s ? fk_rd(cpu, lt) : NULL;
+	u8 *d = t ? fk_wr(cpu, ld, 8 * k) : NULL;
+	if (!d || !fk_apart(d, 8 * k, s, 8 * k) || !fk_apart(d, 8 * k, t, 256)) return;
+	for (u32 i = 0; i < 2 * k; i++, s += 4, d += 4) {
+		const u32 a = t[s[0]], b = t[s[1]], c = t[s[2]], e = t[s[3]];
+		*(u32a *) d = a | b << 8 | c << 16 | e << 24;
+	}
+	*eax = *(const u32a *) (d - 4);
+	*ebx = (*ebx & ~0xffu) | s[-2];
+	*edx = (*edx & ~0xffu) | s[-1];
+	*esi += 8 * k;
+	*edi += 8 * k;
+	*ecx -= k;
+}
+
 /* a PD_known uop: its code is at code */
 static void fast_known(CPUI386 *cpu, u32 what, const u8 *code)
 {
@@ -461,6 +515,8 @@ static void fast_known(CPUI386 *cpu, u32 what, const u8 *code)
 	case FK_PTR_BACK: fk_ptr_copy(cpu, false); break;
 	case FK_PTR_DRAW: fk_ptr_draw(cpu, code); break;
 	case FK_SPRITE: fk_sprite(cpu, code); break;
+	case FK_COPY8: fk_copy8(cpu); break;
+	case FK_XLAT8: fk_xlat8(cpu); break;
 	case FK_SB_WAIT: {
 		const uword lin = cpu->seg[SEG_SS].base + cpu->gprx[5].r32 - 8;
 		u8 *const p = fk_fit(lin, 4) ? fk_wr(cpu, lin, 4) : NULL;
