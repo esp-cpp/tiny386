@@ -219,6 +219,13 @@ pd_movs##A##SFX: { PD_BEGIN; u8 *s, *d; PD_PTR(s, PD_SG(pu), LI(6), N, 0, pd_slo
 	cpu->cc.mask &= ~CF;
 	if (_bit) cpu->flags |= CF; else cpu->flags &= ~CF;
 	PD_NEXT; }
+	// ---- known code (fast_known.h), before its block's uops: no instruction of its own
+pd_known: {
+#ifndef FAST_VERIFY
+	if (!(nullsegs & ((1u << SEG_DS) | (1u << SEG_SS)))) fast_known(cpu, pu->i, bh);
+#endif
+	pu++;
+	PD_DISPATCH; }
 	// ---- REP STOS MOVS: fast_rep, else as pd_classic (fast_ops.h's, the block left after it)
 #define PD_REPL(n) pd_##n:
 	PD_S3(PD_REPL, rstos16) PD_S3(PD_REPL, rstos32) PD_S3(PD_REPL, rmovs16) PD_S3(PD_REPL, rmovs32) {

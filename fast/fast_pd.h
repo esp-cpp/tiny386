@@ -143,7 +143,7 @@ static struct pd_block *pd_cur;    /* the block running (a global: no register f
 #define PD_X87(X)
 #endif
 #define PD_LIST(X) \
-	X(end) X(leave) X(classic) X(nop) \
+	X(end) X(leave) X(classic) X(nop) X(known) \
 	PD_F5(X, mov) \
 	PD_F5(X, add) PD_F5(X, or) PD_F5(X, adc) PD_F5(X, sbb) PD_F5(X, and) PD_F5(X, sub) PD_F5(X, xor) \
 	PD_F5(X, cmp) PD_F5(X, test) \
@@ -958,6 +958,8 @@ static bool pd_may_write(const u8 *p)
 	return true;
 }
 
+#include "fast_known.h"
+
 /* decodes the code at host into bk (instructions start before lim); returns bk's size */
 static size_t pd_decode(CPUI386 *cpu, struct pd_block *bk, const u8 *host, const u8 *lim, bool code16)
 {
@@ -1013,6 +1015,16 @@ static size_t pd_decode(CPUI386 *cpu, struct pd_block *bk, const u8 *host, const
 		e->op = PD_end;
 		e->link = PD_NOLINK;
 		e->ip = p - host;
+#if FAST_KNOWN
+		int known;
+		if (unlikely(n < PD_MAX && (known = fk_find(host, code16)) >= 0)) {   /* its uop before the others */
+			memmove(&bk->u[1], &bk->u[0], n++ * sizeof(struct pd_uop));
+			bk->u[0] = (struct pd_uop) { .op = PD_known, .i = known };
+			if (known == FK_AM_TIMER)
+				for (int k = 1; k < n; k++)
+					if (bk->u[k].ip == FK_AM_PERIOD_AT && bk->u[k].op == PD_mov_rid) bk->u[k].i = FK_AM_PERIOD;
+		}
+#endif
 		bk->n = n;
 		bk->nbytes = p - host;
 		memcpy((u8 *) PD_CODE(bk), host, bk->nbytes);
@@ -1211,7 +1223,12 @@ static struct pd_block *pd_get(CPUI386 *cpu, const u8 *host, const u8 *lim, bool
 			if (!old) old = bk;
 		}
 	if (old && pd_redo(cpu, old, lim)) return old;
-	if (!old && !pd_again(host)) return NULL;
+	if (!old && !pd_again(host)) {
+#if FAST_KNOWN
+		if (fk_find(host, code16) != FK_AM_TIMER)
+#endif
+		return NULL;
+	}
 	return pd_build(cpu, host, lim, code16);
 }
 
@@ -1248,6 +1265,7 @@ static noinline void pd_wrote(uword a, int n, struct pd_block *cur, const struct
  * False if they no longer fit (other length, now a jump): compare the block in full. */
 static bool pd_patch(CPUI386 *cpu, struct pd_block *bk)
 {
+	if (bk->u[0].op == PD_known) return false;   /* (maybe not known any more) */
 	for (int k = 0; k < bk->n - 1; k++) {
 		struct pd_uop *u = &bk->u[k];
 		const uword s = u->ip, e = bk->u[k + 1].ip;
