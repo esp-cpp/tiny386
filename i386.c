@@ -1093,6 +1093,35 @@ static bool IRAM_ATTR modsib(CPUI386 *cpu, int adsz16, int mod, int rm, uword *a
 	else return modsib32(cpu, mod, rm, addr, seg);
 }
 
+#ifdef USE_FAST
+/* The descriptor at lin in RAM, by its page's place kept since the TLB went last; NULL: not now. (Each far call of 16-bit
+ * code and each load of a segment register needs one or two; pages of an LDT and the GDT) */
+static struct { uword pg; u8 *at; } desc_pages[16];
+typedef u32 __attribute__((aligned(1), may_alias)) desc_u32;
+static uword desc_gen = -1, desc_cr3, desc_cr0;
+static const u8 *desc_ptr(CPUI386 *cpu, uword lin)
+{
+	if (unlikely(tlb_gen != desc_gen || cpu->cr3 != desc_cr3 || cpu->cr0 != desc_cr0)) {
+		for (int i = 0; i < 16; i++) desc_pages[i].pg = -1;
+		desc_gen = tlb_gen;
+		desc_cr3 = cpu->cr3;
+		desc_cr0 = cpu->cr0;
+	}
+	if ((lin & 0xfff) > 0xff8) return NULL;
+	const uword pg = lin >> 12;
+	const int i = pg & 15;
+	if (unlikely(desc_pages[i].pg != pg)) {
+		uword paddr = lin;
+		if ((cpu->cr0 & CR0_PG) && !translate_lpgno(cpu, 1, pg, lin, 0, &paddr)) return NULL;
+		paddr &= ~0xfff;
+		if (in_iomem(paddr) || paddr > cpu->phys_mem_last) return NULL;
+		desc_pages[i].at = cpu->phys_mem + paddr;
+		desc_pages[i].pg = pg;
+	}
+	return desc_pages[i].at + (lin & 0xfff);
+}
+#endif
+
 static bool read_desc(CPUI386 *cpu, int sel, uword *w1, uword *w2)
 {
 	OptAddr meml;
@@ -1112,6 +1141,14 @@ static bool read_desc(CPUI386 *cpu, int sel, uword *w1, uword *w2)
 		dolog("read_desc: sel %04x base %x limit %x off %x\n", sel, base, limit, off);
 		THROW(EX_GP, sel & ~0x3);
 	}
+#ifdef USE_FAST
+	const u8 *const d = desc_ptr(cpu, base + off);
+	if (likely(d)) {
+		if (w1) *w1 = *(const desc_u32 *) d;
+		*w2 = *(const desc_u32 *) (d + 4);
+		return true;
+	}
+#endif
 	if (w1) {
 		TRY(translate_laddr(cpu, &meml, 1, base + off, 4, 0));
 		*w1 = load32(cpu, &meml);

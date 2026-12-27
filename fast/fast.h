@@ -345,6 +345,38 @@ static inline __attribute__((always_inline)) int fast_cond(CPUI386 *cpu, int c)
 	return fast_cond_slow(cpu, c);
 }
 
+/* ---- far jumps */
+/* The code segment sel a far CALL, JMP (or RETF: ret) goes to without a change of privilege, as pmcall and pmret check it:
+ * its descriptor; false: theirs (a gate, a task, another level, a fault) */
+static inline bool fast_far_desc(CPUI386 *cpu, u32 sel, bool ret, u32 *w1, u32 *w2)
+{
+	const bool ldt = sel & 4;
+	const uword off = sel & 0xfff8, limit = ldt ? cpu->seg[SEG_LDT].limit : cpu->gdt.limit;
+	if (!(sel & 0xfffc) || off + 7 > limit) return false;
+	const u8 *const d = desc_ptr(cpu, (ldt ? cpu->seg[SEG_LDT].base : cpu->gdt.base) + off);
+	if (unlikely(!d)) return false;
+	*w1 = *(const u32a *) d;
+	*w2 = *(const u32a *) (d + 4);
+	if ((*w2 & 0x9800) != 0x9800) return false;   /* (there, a segment, code) */
+#ifdef AMD64_ENABLE_LEG32
+	if (*w2 & (1 << 21)) return false;
+#endif
+	const int dpl = *w2 >> 13 & 3, rpl = sel & 3;
+	if (ret && rpl != cpu->cpl) return false;
+	if (*w2 & 0x400) return dpl <= cpu->cpl;   /* (conforming) */
+	return dpl == cpu->cpl && rpl <= cpu->cpl;
+}
+/* CS as set_seg loads it (the privilege stays) */
+static inline void fast_far_cs(CPUI386 *cpu, u32 sel, u32 w1, u32 w2)
+{
+	cpu->seg[SEG_CS].sel = sel;
+	cpu->seg[SEG_CS].base = (w1 >> 16) | (w2 & 0xff) << 16 | (w2 & 0xff000000);
+	const uword limit = (w2 & 0xf0000) | (w1 & 0xffff);
+	cpu->seg[SEG_CS].limit = w2 & 0x00800000 ? limit << 12 | 0xfff : limit;
+	cpu->seg[SEG_CS].flags = (w2 >> 8) & 0xffff;
+	cpu->code16 = !(cpu->seg[SEG_CS].flags & SEG_D_BIT);
+}
+
 /* ---- code window: the RAM around CS:eip (unpaged: below 640K, or from the BIOS up; paged: the page).
  * It ends 15 bytes early, so any instruction starting in it lies in it. */
 struct fast_win { const u8 *pc, *lo; uword len; uintptr_t ipd; };

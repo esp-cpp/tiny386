@@ -1716,6 +1716,18 @@ static bool jit_uop(struct jit_ctx *c, const struct pd_uop *u, int hi)
 	const struct pd_block *bk = c->bk;
 	const int k = c->k;
 	if (hi == PD_nop) return true;
+	/* known code (fast_known.h): all registers through gprx */
+	if (hi == PD_known) {
+		if (u->i == FK_AM_TIMER) return true;
+		c->segs |= (1u << SEG_DS) | (1u << SEG_SS);
+		jit_flush(c);
+		for (int r = 0; r < 8; r++) SW(G(r), R_S0, OFF(gprx) + 4 * r);
+		jit_li(jb, R_A1, u->i);
+		jit_li(jb, R_A2, (u32) (uintptr_t) bk->host);
+		jit_call(c, (const void *) fast_known);
+		for (int r = 0; r < 8; r++) if (r != 4) LW(G(r), R_S0, OFF(gprx) + 4 * r);
+		return true;
+	}
 	if (hi == PD_end) {
 		/* the block's end: on to the code after it, by the end's link slot */
 		jit_flush(c);

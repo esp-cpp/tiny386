@@ -219,6 +219,13 @@ pd_movs##A##SFX: { PD_BEGIN; u8 *s, *d; PD_PTR(s, PD_SG(pu), LI(6), N, 0, pd_slo
 	cpu->cc.mask &= ~CF;
 	if (_bit) cpu->flags |= CF; else cpu->flags &= ~CF;
 	PD_NEXT; }
+	// ---- known code (fast_known.h), before its block's uops: no instruction of its own
+pd_known: {
+#ifndef FAST_VERIFY
+	if (!(nullsegs & ((1u << SEG_DS) | (1u << SEG_SS)))) fast_known(cpu, pu->i, bh);
+#endif
+	pu++;
+	PD_DISPATCH; }
 	// ---- REP STOS MOVS: fast_rep, else as pd_classic (fast_ops.h's, the block left after it)
 #define PD_REPL(n) pd_##n:
 	PD_S3(PD_REPL, rstos16) PD_S3(PD_REPL, rstos32) PD_S3(PD_REPL, rmovs16) PD_S3(PD_REPL, rmovs32) {
@@ -368,6 +375,60 @@ pd_calli_rw: { PD_BEGIN; uword _v = lreg16(pu->rm); PD_STACK(s, -2, 2, 1); SP_AD
 pd_calli_rd: { PD_BEGIN; uword _v = lreg32(pu->rm); PD_STACK(s, -4, 4, 1); SP_ADD(-4); fs32(s, EIP_OF(PD_NEXTIP)); PD_JUMP((const u8 *) (ipd + _v)); }
 pd_calli_mw: { PD_BEGIN; PD_MEM(p, 2, 0); uword _v = fm16(p); PD_STACK(s, -2, 2, 1); SP_ADD(-2); fs16(s, EIP_OF(PD_NEXTIP)); PD_JUMP((const u8 *) (ipd + _v)); }
 pd_calli_md: { PD_BEGIN; PD_MEM(p, 4, 0); uword _v = fm32(p); PD_STACK(s, -4, 4, 1); SP_ADD(-4); fs32(s, EIP_OF(PD_NEXTIP)); PD_JUMP((const u8 *) (ipd + _v)); }
+
+	// ---- far calls, jumps and returns in protected mode to code of the same privilege; others by fast_ops.h (pd_classic)
+#define PD_FAR_GO(sel, w1, w2, off) do { \
+		fast_far_cs(cpu, (sel), (w1), (w2)); \
+		eip = (off); \
+		code16 = cpu->code16; \
+		pfx0 = code16 ? 3 : 0; \
+		ops_cur = code16 ? ops_16 : ops_32; \
+		if (--steps < 0) { cpu->next_ip = eip; goto out_ip; } \
+		struct fast_win _w; \
+		if (unlikely(!fast_window(cpu, eip, &_w))) goto reload; \
+		pc = _w.pc; win_lo = _w.lo; win_end = _w.lo + _w.len; ipd = _w.ipd; \
+		lk = &((struct pd_uop *) pu)->link; \
+		goto pd_go; \
+	} while (0)
+#ifdef FAST_VERIFY
+#define PD_FAR_OK 0
+#else
+#define PD_FAR_OK PROTECTED
+#endif
+#define PD_FAR_CALL(sel_, off_, SZ, PUT) do { \
+		u32 _sel = (sel_), _w1, _w2; \
+		const uword _off = (off_); \
+		if (!fast_far_desc(cpu, _sel, false, &_w1, &_w2) || ((REGi(4) - 2 * SZ) & sp_mask) > sp_mask - (2 * SZ - 1)) goto pd_classic; \
+		PD_STACK(s, -2 * SZ, 2 * SZ, 1); \
+		PUT(s + SZ, cpu->seg[SEG_CS].sel); \
+		PUT(s, EIP_OF(PD_NEXTIP)); \
+		SP_ADD(-2 * SZ); \
+		PD_FAR_GO((_sel & 0xfffc) | cpu->cpl, _w1, _w2, _off); \
+	} while (0)
+#define PD_FAR_JMP(sel_, off_) do { \
+		u32 _sel = (sel_), _w1, _w2; \
+		const uword _off = (off_); \
+		if (!fast_far_desc(cpu, _sel, false, &_w1, &_w2)) goto pd_classic; \
+		PD_FAR_GO((_sel & 0xfffc) | cpu->cpl, _w1, _w2, _off); \
+	} while (0)
+#define PD_FAR_RET(SZ, GET) do { \
+		if (((REGi(4)) & sp_mask) > sp_mask - (2 * SZ - 1)) goto pd_classic; \
+		PD_STACK(s, 0, 2 * SZ, 0); \
+		u32 _sel = GET(s + SZ) & 0xffff, _w1, _w2; \
+		const uword _off = GET(s); \
+		if (!fast_far_desc(cpu, _sel, true, &_w1, &_w2)) goto pd_classic; \
+		SP_ADD(2 * SZ + (u16) pu->d); \
+		PD_FAR_GO(_sel, _w1, _w2, _off); \
+	} while (0)
+pd_callf16: { PD_BEGIN; if (!PD_FAR_OK) goto pd_classic; PD_FAR_CALL(pu->b | pu->x << 8, pu->d, 2, fs16); }
+pd_callf32: { PD_BEGIN; if (!PD_FAR_OK) goto pd_classic; PD_FAR_CALL(pu->b | pu->x << 8, pu->d, 4, fs32); }
+pd_jmpf16: pd_jmpf32: { PD_BEGIN; if (!PD_FAR_OK) goto pd_classic; PD_FAR_JMP(pu->b | pu->x << 8, pu->d); }
+pd_callfm16: { PD_BEGIN; if (!PD_FAR_OK) goto pd_classic; PD_MEM(p, 4, 0); PD_FAR_CALL(fm16(p + 2), fm16(p), 2, fs16); }
+pd_callfm32: { PD_BEGIN; if (!PD_FAR_OK) goto pd_classic; PD_MEM(p, 6, 0); PD_FAR_CALL(fm16(p + 4), fm32(p), 4, fs32); }
+pd_jmpfm16: { PD_BEGIN; if (!PD_FAR_OK) goto pd_classic; PD_MEM(p, 4, 0); PD_FAR_JMP(fm16(p + 2), fm16(p)); }
+pd_jmpfm32: { PD_BEGIN; if (!PD_FAR_OK) goto pd_classic; PD_MEM(p, 6, 0); PD_FAR_JMP(fm16(p + 4), fm32(p)); }
+pd_retf16: { PD_BEGIN; if (!PD_FAR_OK) goto pd_classic; PD_FAR_RET(2, fm16); }
+pd_retf32: { PD_BEGIN; if (!PD_FAR_OK) goto pd_classic; PD_FAR_RET(4, fm32); }
 
 	// ---- between blocks
 pd_end: { pc = bh + pu->ip; lk = &((struct pd_uop *) pu)->link; goto pd_go; }
