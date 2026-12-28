@@ -2974,7 +2974,8 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 			count = countd; \
 		if (cpu->cb.io_read_string && dir > 0 && \
 		    (memld.addr1 | 4095) <= cpu->phys_mem_last && \
-		    !in_iomem(memld.addr1) && !in_iomem(memld.addr1 | 4095)) { \
+		    !in_iomem(memld.addr1) && !in_iomem(memld.addr1 | 4095) && \
+		    !in_rom(cpu, memld.addr1)) { \
 			int count1 = cpu->cb.io_read_string( \
 				cpu->cb.io, lreg16(2), \
 				cpu->phys_mem + memld.addr1, dir, count); \
