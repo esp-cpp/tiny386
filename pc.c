@@ -33,6 +33,7 @@ typedef struct CPUABS {
 	void (*register_mem)(void *cpu, int slot, uint32_t addr, uint32_t len,
 			     void *ptr);
 	void (*enable_fpu)(void *cpu);
+	void (*set_rom)(void *cpu, uint32_t addr, uint32_t size);
 	void (*_raise_irq)(void *, PicState2 *);
 } CPUABS;
 
@@ -41,6 +42,7 @@ static CPUABS *cpu_new(int gen, char *phys_mem, long phys_mem_size, CPU_CB **cb)
 	CPUABS *cpu = malloc(sizeof(CPUABS));
 	if (gen < 0) {
 		cpu->cpu = cpukvm_new(phys_mem, phys_mem_size, cb);
+		cpu->set_rom = NULL;
 		cpu->reset = (void *) cpukvm_reset;
 		cpu->reset_pm = (void *) cpukvm_reset_pm;
 		cpu->set_gpr = (void *) cpukvm_set_gpr;
@@ -51,6 +53,7 @@ static CPUABS *cpu_new(int gen, char *phys_mem, long phys_mem_size, CPU_CB **cb)
 	} else {
 #if defined(USE_AMD64)
 		cpu->cpu = cpuamd64_new(gen, phys_mem, phys_mem_size, cb);
+		cpu->set_rom = NULL;
 		cpu->reset = (void *) cpuamd64_reset;
 		cpu->reset_pm = (void *) cpuamd64_reset_pm;
 		cpu->set_gpr = (void *) cpuamd64_set_gpr;
@@ -60,6 +63,7 @@ static CPUABS *cpu_new(int gen, char *phys_mem, long phys_mem_size, CPU_CB **cb)
 		cpu->_raise_irq = raise_irq_amd64;
 #else
 		cpu->cpu = cpui386_new(gen, phys_mem, phys_mem_size, cb);
+		cpu->set_rom = (void *) cpui386_set_rom;
 		cpu->reset = (void *) cpui386_reset;
 		cpu->reset_pm = (void *) cpui386_reset_pm;
 		cpu->set_gpr = (void *) cpui386_set_gpr;
@@ -99,6 +103,12 @@ static void cpu_register_mem(CPUABS *cpu, int slot, uint32_t addr, uint32_t len,
 		cpu->register_mem(cpu->cpu, slot, addr, len, ptr);
 }
 
+static void cpu_set_rom(CPUABS *cpu, uint32_t addr, uint32_t size)
+{
+	if (cpu->set_rom)
+		cpu->set_rom(cpu->cpu, addr, size);
+}
+
 static void cpu_enable_fpu(CPUABS *cpu)
 {
 	if (cpu->enable_fpu)
@@ -115,6 +125,7 @@ static void cpu_enable_fpu(CPUABS *cpu)
 #define cpu_step cpui386_step
 #define cpu_register_mem(...) do {} while (0) //noop
 #define cpu_enable_fpu cpui386_enable_fpu
+#define cpu_set_rom cpui386_set_rom
 #define cpu_new cpui386_new
 #define raise_irq(...) raise_irq_i386
 #define raise_irq_param(o) (o)
@@ -125,6 +136,7 @@ static void cpu_enable_fpu(CPUABS *cpu)
 #define cpu_step cpuamd64_step
 #define cpu_register_mem(...) do {} while (0) //noop
 #define cpu_enable_fpu(...) do {} while (0) //noop
+#define cpu_set_rom(...) do {} while (0) //noop
 #define cpu_new cpuamd64_new
 #define raise_irq(...) raise_irq_amd64
 #define raise_irq_param(o) (o)
@@ -954,8 +966,11 @@ void load_bios_and_reset(PC *pc)
 {
 	if (pc->bios && pc->bios[0])
 		load_rom(pc->phys_mem, pc->bios, 0x100000, 1);
-	if (pc->vga_bios && pc->vga_bios[0])
-		load_rom(pc->phys_mem, pc->vga_bios, 0xc0000, 0);
+	if (pc->vga_bios && pc->vga_bios[0]) {
+		int size = load_rom(pc->phys_mem, pc->vga_bios, 0xc0000, 0);
+		if (size > 0)
+			cpu_set_rom(pc->cpu, 0xc0000, (size + 4095) & ~4095);
+	}
 	if (pc->kernel && pc->kernel[0]) {
 		int start_addr = 0x10000;
 		int cmdline_addr = 0xf800;

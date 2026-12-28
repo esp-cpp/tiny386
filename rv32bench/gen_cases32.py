@@ -6,6 +6,7 @@ Each stores its result and halts; run.sh's EXTRA=DUMP=<address> prints it:
   repio  an overlapping REP MOVSD's element half in RAM, half not (the half):     DUMP=753664   00009090
   sti    STI last in its block, then HLT, one-shot interrupts (a lost one hangs): DUMP=2228224  0000600d
   jumps  jumps alone in their blocks (after a JECXZ, chained, through a table, a RET): DUMP=2228224  0000ac00 00001388
+  rom    stores of all kinds to the VGA BIOS with paging on, which go nowhere (across its ends: the bytes outside): DUMP=2228224  00000000 44bb6655
 """
 import struct, sys
 BASE, RES = 0x100000, 0x220000
@@ -78,6 +79,32 @@ elif test == 'jumps':      # EDX: 8 a turn, and the last of a list's 100 element
     e(b'\x89\xef\x5d')                                 # mov edi, ebp; pop ebp
     e(b'\x81\xe7' + I(0xffff)); e(b'\x43\x4e'); jcc(5, turn)   # and edi, 0xffff; inc ebx; dec esi
     e(b'\x01\xfa'); done([EDX, EBX])
+elif test == 'rom':        # EAX: what changed in the VGA BIOS (but by the store before paging); EBX: the bytes beside it
+    ROM, END, N, WAS = 0xc0000, 0xca000, 0x210000, 0x210004
+    def total(r):          # the ROM's dwords added up
+        mov(ESI, ROM); mov(ECX, (END - ROM) // 4); e(bytes([0x31, 0xc0 | r << 3 | r]))
+        L = pos; e(bytes([0x03, r << 3 | 6])); e(b'\x83\xc6\x04\x49'); jcc(5, L)
+    def rep(op, count, to, src=0x100000): mov(ESI, src); mov(EDI, to); mov(ECX, count); e(b'\xf3' + op)
+    st(ROM + 16, 0x13572468)
+    paging(at_=[(0x206000, 0xc9000)])
+    total(EAX); e(b'\xa3' + I(WAS)); st(N, 300); mov(EBP, 0)
+    loop = pos
+    mov(EAX, 0x5a5aa5a5); mov(EBX, 0x01010101)
+    e(b'\xc6\x05' + I(ROM) + b'\x99'); e(b'\x66\xc7\x05' + I(ROM + 2) + b'\x99\x88'); st(ROM + 0x1000, 0x99887766)
+    e(b'\xa2' + I(ROM + 1)); e(b'\x66\xa3' + I(ROM + 0x2001)); e(b'\xa3' + I(ROM + 0x3003))
+    e(b'\x01\x1d' + I(ROM)); e(b'\xff\x05' + I(ROM + 4)); e(b'\x89\xc1\x87\x0d' + I(ROM + 8))
+    e(b'\x89\xe2\xbc' + I(ROM + 0x2000) + b'\x50\x60\x89\xd4')          # esp there: push eax, pushad
+    e(b'\xd9\xe8\xdd\x1d' + I(ROM + 0x20))                              # fld1, fstp qword
+    e(b'\xfc'); rep(b'\xab', (END - ROM) // 4, ROM); rep(b'\xaa', 4095, ROM + 0x3001); rep(b'\xa5', 1024, ROM + 0x4000)
+    e(b'\xfd'); rep(b'\xab', 1024, ROM + 0x5ffc); e(b'\xfc')
+    mov(ESI, 0x100000); mov(EDI, ROM + 0x40); e(b'\xab\xa4\x66\xa5')     # stosd, movsb, movsw
+    st(END - 2, 0x44332211); e(b'\x66\xc7\x05' + I(END - 1) + b'\xaa\xbb'); st(0x205ffe, 0x88776655)
+    e(b'\x8b\x0d' + I(ROM)); e(b'\x81\xf1' + I(0xe94daa55)); e(b'\x09\xcd')   # read again at once: as it was
+    e(b'\xff\x0d' + I(N)); jcc(5, loop)
+    total(EAX); e(b'\x33\x05' + I(WAS)); e(b'\x09\xe8')
+    e(b'\x8b\x0d' + I(ROM + 16)); e(b'\x81\xf1' + I(0x13572468)); e(b'\x09\xc8')
+    e(b'\x0f\xb7\x1d' + I(END)); e(b'\xc1\xe3\x10'); e(b'\x0f\xb7\x0d' + I(0x205ffe)); e(b'\x09\xcb')
+    done([EAX, EBX])
 elif test == 'cr2':        # CR2 as it was: the code before the page that isn't there never touches it
     paging([BASE + 0x4000])
     mov(EAX, 0x12345678); e(b'\x0f\x22\xd0')

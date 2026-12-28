@@ -59,6 +59,8 @@ typedef struct {
 	// TODO: fpu state...
 } CPUI386_State;
 
+/* a ROM at a physical address in the RAM: once paging is on, stores there go nowhere (size 0: none) */
+void cpui386_set_rom(CPUI386 *cpu, uword addr, uword size);
 void cpui386_get_state(CPUI386 *cpu, CPUI386_State *state);
 void cpui386_set_state(CPUI386 *cpu, CPUI386_State *state);
 int cpui386_get_excno(CPUI386 *cpu);

@@ -95,6 +95,7 @@ struct CPUI386 {
 
 	u8 *phys_mem;
 	u32 phys_mem_last;
+	u32 rom_addr, rom_size; /* cpui386_set_rom() */
 
 	long cycle;
 
@@ -763,6 +764,21 @@ static inline bool in_iomem(uword addr)
 	return (addr >= 0xa0000 && addr < 0xc0000) || addr >= 0xe0000000;
 }
 
+/* A ROM in the RAM's range (the VGA BIOS): stores there go nowhere, as on a PC. Only with paging on, so once an OS
+ * runs: before that, the BIOS sets its own variables there. Windows 95's display driver counts on it: at a shutdown
+ * it stores 64 KB from B8000 on. */
+static inline bool in_rom(CPUI386 *cpu, uword addr)
+{
+	return unlikely(addr - cpu->rom_addr < cpu->rom_size) && (cpu->cr0 & CR0_PG);
+}
+
+void cpui386_set_rom(CPUI386 *cpu, uword addr, uword size)
+{
+	cpu->rom_addr = addr;
+	cpu->rom_size = size;
+	tlb_clear(cpu);
+}
+
 static u8 IRAM_ATTR load8(CPUI386 *cpu, OptAddr *res)
 {
 	uword addr = res->addr1;
@@ -823,11 +839,25 @@ static void IRAM_ATTR store8(CPUI386 *cpu, OptAddr *res, u8 val)
 		cpu->cb.iomem_write8(cpu->cb.iomem, addr, val);
 		return;
 	}
-	if (unlikely(addr > cpu->phys_mem_last)) {
+	if (unlikely(addr > cpu->phys_mem_last || in_rom(cpu, addr))) {
 		return;
 	}
 	pstore8(cpu, addr, val);
 	I386_RAM_WRITTEN(addr, 1);
+}
+
+/* a store of n bytes that is in the ROM, or in two pages one of which is: its bytes outside alone. false: it isn't */
+static bool store_rom(CPUI386 *cpu, OptAddr *res, u32 val, int n)
+{
+	const bool two = res->res != ADDR_OK1;
+	if (likely(!in_rom(cpu, res->addr1) && !(two && in_rom(cpu, res->addr2))))
+		return false;
+	const int first = two ? 4096 - (res->addr1 & 4095) : n;
+	for (int i = 0; i < n; i++) {
+		OptAddr a = { .res = ADDR_OK1, .addr1 = i < first ? res->addr1 + i : res->addr2 + i - first };
+		store8(cpu, &a, val >> (8 * i));
+	}
+	return true;
 }
 
 static void IRAM_ATTR store16(CPUI386 *cpu, OptAddr *res, u16 val)
@@ -837,6 +867,9 @@ static void IRAM_ATTR store16(CPUI386 *cpu, OptAddr *res, u16 val)
 		return;
 	}
 	if (unlikely(res->addr1 > cpu->phys_mem_last)) {
+		return;
+	}
+	if (unlikely(store_rom(cpu, res, val, 2))) {
 		return;
 	}
 	if (likely(res->res == ADDR_OK1)) {
@@ -856,6 +889,9 @@ static void IRAM_ATTR store32(CPUI386 *cpu, OptAddr *res, u32 val)
 		return;
 	}
 	if (unlikely(res->addr1 > cpu->phys_mem_last)) {
+		return;
+	}
+	if (unlikely(store_rom(cpu, res, val, 4))) {
 		return;
 	}
 	I386_RAM_WRITTEN(res->addr1, 4);
@@ -2938,7 +2974,8 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 			count = countd; \
 		if (cpu->cb.io_read_string && dir > 0 && \
 		    (memld.addr1 | 4095) <= cpu->phys_mem_last && \
-		    !in_iomem(memld.addr1) && !in_iomem(memld.addr1 | 4095)) { \
+		    !in_iomem(memld.addr1) && !in_iomem(memld.addr1 | 4095) && \
+		    !in_rom(cpu, memld.addr1)) { \
 			int count1 = cpu->cb.io_read_string( \
 				cpu->cb.io, lreg16(2), \
 				cpu->phys_mem + memld.addr1, dir, count); \

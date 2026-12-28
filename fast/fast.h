@@ -139,6 +139,8 @@ static noinline u8 *ftlb_miss(CPUI386 *cpu, uword lin, int size, int write)
 	}
 	if (in_iomem(paddr) || paddr >= FAST_RAM_SIZE(cpu))
 		return NULL;
+	if (write && in_rom(cpu, paddr))   /* (tiny386 drops it) */
+		return NULL;
 	uintptr_t delta = (uintptr_t) cpu->phys_mem + paddr - (pg << 12);
 	if (e->delta != delta || e->rtag != pg)
 		e->wtag = e->jtag = -1;
