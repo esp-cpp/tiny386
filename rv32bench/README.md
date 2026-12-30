@@ -27,6 +27,10 @@ The loops' code isn't here (it is theirs): loops.bin is made from your own copie
 `gen_far32.py <seed>` makes far calls, jumps and returns of all kinds in ring 0 and 3, to good and bad code segments that
 change meanwhile: a build with `-DPD_FAR=0` and one without must end with the same RAM, sum and count of instructions.
 
+`gen_ss16.py <out.img>` is a boot sector (`hda = ` in the ini) that changes between two stacks while the timer interrupts it
+10,000 times a second: no interrupt may come between MOV SS or POP SS and the MOV SP after it. `EXTRA=DUMP=1280` prints
+the wrong ones first: 0. The seventh number says which of its 12 places interrupts came in: 1ffe, or the run says little.
+
 It prints the RAM's and the frame's hashes at the end (the RAM without 0xa0000-0x100000,
 where tiny386 keeps its own structures), and with -DFAST_JIT the recompiler's counts.
 Timings under QEMU say little about a chip: its fence.i drops QEMU's translations.
