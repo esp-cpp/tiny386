@@ -29,7 +29,7 @@ change meanwhile: a build with `-DPD_FAR=0` and one without must end with the sa
 
 `gen_ss16.py <out.img>` is a boot sector (`hda = ` in the ini) that changes between two stacks while the timer interrupts it
 10,000 times a second: no interrupt may come between MOV SS or POP SS and the MOV SP after it. `EXTRA=DUMP=1280` prints
-the wrong ones first: 0.
+the wrong ones first: 0. The seventh number says which of its 12 places interrupts came in: 1ffe, or the run says little.
 
 It prints the RAM's and the frame's hashes at the end (the RAM without 0xa0000-0x100000,
 where tiny386 keeps its own structures), and with -DFAST_JIT the recompiler's counts.
