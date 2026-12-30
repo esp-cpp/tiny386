@@ -131,7 +131,9 @@ FL(op_8e): { u8 m = *pc++; int r = (m >> 3) & 7, rm = m & 7;   // MOV Sw,Ew (pro
 	cpu->seg[r].flags = 0;
 	if (r == SEG_SS) {
 		sp_mask = cpu->sp_mask = 0xffff;
-		steps++;   // no interrupt before the next instruction
+		// no interrupt before the next instruction: it's run whatever steps are left (in a block they may be below 0,
+		// they're checked at its end; steps++ then let one in with SS loaded and SP not yet)
+		if (steps < 1) steps = 1;
 		FV_SKIP;
 	}
 	NEXT; }
@@ -288,7 +290,7 @@ FL(op_pop_seg): {
 	cpu->seg[sg].flags = 0;
 	if (sg == SEG_SS) {
 		sp_mask = cpu->sp_mask = 0xffff;
-		steps++;
+		if (steps < 1) steps = 1;   // (as MOV SS)
 		FV_SKIP;
 	}
 	NEXT; }
