@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """gen_retrace16.py <out.img>: a boot sector that waits for the vertical retrace (port 3DAh, bit 3) as DOS games do, and counts it for
 91 timer ticks (5 s): in text mode, in mode 13h, and in mode 13h with the whole screen filled after each. Prints the three counts (hex)
-and halts: 0x15e (350) each is a VGA's 70 a second."""
+and halts: 0x15e (350) each is a VGA's 70 a second, 0x15c what
+VGA_RETRACE_BY_CLOCK gives."""
 import struct, sys
 org, b = 0x7c00, bytearray(); W = lambda v: struct.pack('<H', v & 0xffff)
 def e(x): b.extend(x)
