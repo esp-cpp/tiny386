@@ -27,6 +27,10 @@ The loops' code isn't here (it is theirs): loops.bin is made from your own copie
 `gen_far32.py <seed>` makes far calls, jumps and returns of all kinds in ring 0 and 3, to good and bad code segments that
 change meanwhile: a build with `-DPD_FAR=0` and one without must end with the same RAM, sum and count of instructions.
 
+`gen_retrace16.py <out.img>` is a boot sector (`hda = ` in the ini), for a board rather than QEMU: it waits for the vertical
+retrace as DOS games do and prints how often that came in 5 s, in text mode, in mode 13h, and in mode 13h with the screen
+filled each time. 15E each is a VGA's 70 a second (`-DVGA_RETRACE_BY_CLOCK`).
+
 It prints the RAM's and the frame's hashes at the end (the RAM without 0xa0000-0x100000,
 where tiny386 keeps its own structures), and with -DFAST_JIT the recompiler's counts.
 Timings under QEMU say little about a chip: its fence.i drops QEMU's translations.

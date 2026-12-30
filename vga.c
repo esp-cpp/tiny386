@@ -1678,6 +1678,26 @@ static void vga_graphic_refresh(VGAState *s,
     redraw_func(opaque, 0, 0, fb_dev->width, fb_dev->height);
 }
 
+#ifdef VGA_RETRACE_BY_CLOCK
+/* Input status 1 (3DAh) as a monitor's beam would have it now: 70 pictures a second, 60 in modes of 480 lines
+   (both sync polarities negative). vga_step()'s bits only move on when the host's display task comes by: a game
+   that draws and waits for the retrace saw 25 a second instead of 70, and ran in slow motion.
+   Of 449 (525) lines the last 49 (45) aren't shown, the retrace is in them; at a line's end the display is off
+   for a moment as well (6 of its 32 us). */
+static uint8_t vga_st01_now(VGAState *s)
+{
+    const int tall = (s->msr & 0xc0) == 0xc0;
+    const uint32_t lines = tall ? 525 : 449, shown = tall ? 480 : 400;
+    const uint32_t us = get_uticks() % (lines * 32), line = us / 32;     /* (a line takes 31.8 us) */
+    uint8_t v = s->st01 & ~(ST01_V_RETRACE | ST01_DISP_ENABLE);
+    if (line >= shown || us % 32 >= 26)
+        v |= ST01_DISP_ENABLE;
+    if (line >= shown + 10)                              /* (to the next picture: a loop that looks now and then sees it) */
+        v |= ST01_V_RETRACE;
+    return v;
+}
+#endif
+
 int vga_step(VGAState *s)
 {
     uint32_t now = get_uticks();
@@ -1897,6 +1917,9 @@ uint32_t vga_ioport_read(VGAState *s, uint32_t addr)
             /* just toggle to fool polling */
 //            s->st01 ^= ST01_V_RETRACE | ST01_DISP_ENABLE;
             val = s->st01;
+#ifdef VGA_RETRACE_BY_CLOCK
+            val = vga_st01_now(s);
+#endif
             s->ar_flip_flop = 0;
             break;
         default:
