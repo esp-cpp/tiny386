@@ -15,7 +15,7 @@
 
 #define SECTORS (64 * 66 + 21)   // (its last piece is a part of one)
 #define BYTES (SECTORS * 512)
-static const char *const kImage = "undo.img";
+static const char *const kImage = "undo.img", *const kImage2 = "";   // (no second one)
 
 #include "testfiles.h"
 
@@ -90,7 +90,7 @@ int main(void) {
   fwrite(now, 1, BYTES, f);
   fclose(f);
   remove("undo.img.old");
-  static unsigned long backs[3], damages, anew, full, finished, foreign, sessions, torn, unkept, refused, fits;
+  static unsigned long backs[3], restored, damages, anew, full, finished, foreign, sessions, torn, unkept, refused, fits;
   static volatile uint32_t points[DU_POINTS] = {0, 0, 1};
   static volatile int sure = 1;            // the points are those, for certain: no power cut and no error since they were seen
   static volatile int back_to = -1;        // a way back begun, and its point's id
@@ -122,6 +122,20 @@ int main(void) {
       sure = 0;
       bad = 1;
       damages++;
+    }
+    // a way back was cut off, and somebody puts a backup of the image in its place, with any time
+    if (back_to >= 0 && rnd(3) == 0) {
+      const int k = rnd(KEPT);
+      const uint8_t *was = rnd(2) && shut[k].there ? shut[k].was : kept[k].id ? kept[k].was : NULL;
+      if (was) {
+        memcpy(now, was, BYTES);
+        f = fopen(kImage, "wb");
+        fwrite(now, 1, BYTES, f);
+        fclose(f);
+        if (rnd(3)) image_time = (rnd(2) ? clock_now : clock_now - 5000) & ~1;
+        sure = 0;
+        restored++;
+      }
     }
     // now and then somebody else changes the image between the sessions, or a session keeps nothing
     if (back_to < 0 && rnd(12) == 0) {
@@ -281,7 +295,7 @@ int main(void) {
   }
   printf("undotest: seed %ld fine: %lu sessions, %lu writes, %lu power cuts (%lu in a write to the image), %lu errors of the card "
          "(%lu writes refused); %lu times others' changes, %lu without a record; back to the newest %lu, the older %lu, the "
-         "shutdown %lu, %lu begun and finished later; %lu writes without a way back; %lu points compared, %lu times begun anew, %lu bytes gone bad\n",
-         seed, sessions, writes, cuts, torn, fails, refused, foreign, unkept, backs[0], backs[1], backs[2], finished, full, fits, anew, damages);
+         "shutdown %lu, %lu begun and finished later; %lu writes without a way back; %lu points compared, %lu times begun anew, %lu bytes gone bad, %lu backups put in place\n",
+         seed, sessions, writes, cuts, torn, fails, refused, foreign, unkept, backs[0], backs[1], backs[2], finished, full, fits, anew, damages, restored);
   return 0;
 }

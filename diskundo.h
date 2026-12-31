@@ -39,6 +39,8 @@ uint32_t du_pieces(const DiskUndo *du, int point);
  * from the image */
 int du_go_back(DiskUndo *du, int point);
 int du_half_way(const DiskUndo *du);
+/* The newest point's id, also while the header can't be written */
+uint32_t du_file_id(const DiskUndo *du);
 /* The number given to du_snapshot() with the point */
 uint32_t du_tag(const DiskUndo *du, int point);
 /* Up to DU_NOTES numbers (not 0) of the user's stay in the file, until it begins anew: is this one there? 0: it is now, or

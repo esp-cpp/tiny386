@@ -1,5 +1,6 @@
 // The files of undotest.c, and of whatever else is to live through power cuts and failing cards: included once, by the test
 #pragma once
+#include <errno.h>
 #include <fcntl.h>
 #include <setjmp.h>
 #include <stdint.h>
@@ -25,7 +26,7 @@ static jmp_buf power;
 static long cut = -1, fail = -1;
 static long fail_more, failing;   // (failing: how many more)
 static int fds[16], fd_dirty[16], fd_image[16], fd_dead[16];
-static long image_time = 1600000000, clock_now = 1600000000;   // (FAT's times: 2 s)
+static long image_time = 1600000000, image2_time = 1600000000, clock_now = 1600000000;   // (FAT's times: 2 s)
 time_t t_time(time_t *t) { return clock_now; }
 static unsigned long writes, cuts, fails;
 static void lights_out(void) {
@@ -42,7 +43,7 @@ int t_open(const char *path, int flags, ...) {
     if (!fds[i]) {
       fds[i] = fd + 1;
       fd_dirty[i] = fd_dead[i] = 0;
-      fd_image[i] = !strcmp(path, kImage);
+      fd_image[i] = !strcmp(path, kImage) ? 1 : !strcmp(path, kImage2) ? 2 : 0;
       return fd;
     }
   printf("undotest: files left open\n");
@@ -107,11 +108,11 @@ ssize_t t_write(int fd, const void *buf, size_t size) {
 int t_fsync(int fd) {
   const int i = slot(fd);
   if (cut >= 0 && cut-- == 0) {
-    if (rnd(2) && fd_dirty[i] && fd_image[i]) image_time = clock_now & ~1;   // (just done)
+    if (rnd(2) && fd_dirty[i] && fd_image[i]) *(fd_image[i] == 2 ? &image2_time : &image_time) = clock_now & ~1;   // (just done)
     lights_out();
   }
   if (fails_now(i)) return -1;
-  if (fd_dirty[i] && fd_image[i]) image_time = clock_now & ~1;
+  if (fd_dirty[i] && fd_image[i]) *(fd_image[i] == 2 ? &image2_time : &image_time) = clock_now & ~1;
   fd_dirty[i] = 0;
   return 0;
 }
@@ -122,12 +123,14 @@ int t_close(int fd) {
   return close(fd);
 }
 int t_stat(const char *path, struct stat *st) {
+  if (!strcmp(path, kImage) || !strcmp(path, kImage2)) ;
+  else if (failing > 0 && failing--) { errno = EIO; return -1; }   // (the card doesn't answer)
   FILE *f = fopen(path, "rb");
-  if (!f) return -1;
+  if (!f) { errno = ENOENT; return -1; }
   memset(st, 0, sizeof *st);
   fseek(f, 0, SEEK_END);
   st->st_size = ftell(f);
-  st->st_mtime = image_time;
+  st->st_mtime = !strcmp(path, kImage2) ? image2_time : image_time;
   fclose(f);
   return 0;
 }

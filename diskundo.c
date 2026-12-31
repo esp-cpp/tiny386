@@ -2,6 +2,7 @@
 #ifdef DISK_UNDO
 #include "diskundo.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +26,9 @@
 
 #define MAGIC 0x4f444e55                       /* "UNDO" */
 #define RECORD_MAGIC 0x43455250
-#define FORMAT 3
+#define TABLE_MAGIC 0x4c424154                 /* "TABL": du_table() */
+#define TABLE_SUMS (PIECE_BYTES / 4)
+#define FORMAT 4
 #define FIRST 32                               /* pieces looked at: 1 MB */
 
 typedef struct {
@@ -69,6 +72,7 @@ struct DiskUndo {
 	int was_closed;
 	int broken;            /* no way back any more: the header has no points */
 	int lost;              /* the header on the card isn't h */
+	uint32_t torn;         /* the piece + 1 that a way back was at when it was cut off (0: none) */
 	int told;              /* it has a record of this session, since the last sync */
 	uint64_t most;
 	DiskUndoRead *read;
@@ -99,6 +103,13 @@ static int du_io(int fd, off_t pos, void *buf, size_t size, int wr)
 		size -= k;
 	}
 	return 0;
+}
+
+/* there's no such file, for certain */
+static int du_missing(const char *path)
+{
+	struct stat st;
+	return stat(path, &st) != 0 && errno == ENOENT;
 }
 
 static off_t du_place(uint32_t index) { return RECORDS_AT + (off_t)index * RECORD_BYTES; }
@@ -214,6 +225,104 @@ static int du_first(DiskUndo *du, uint32_t *to, const uint32_t *with, uint32_t s
 	return same;
 }
 
+/* a piece of the image into buf's data, 0 after its end: its sum; 0: it can't be read */
+static uint32_t du_piece_sum(DiskUndo *du, int fd, uint32_t piece)
+{
+	const int64_t pos = (int64_t)piece * PIECE_BYTES, left = du->h.size - pos;
+	memset(du->buf + SECTOR, 0, PIECE_BYTES);
+	return du_io(fd, pos, du->buf + SECTOR, left < PIECE_BYTES ? left : PIECE_BYTES, 0) ? 0 :
+	       du_sum(du->buf + SECTOR, PIECE_BYTES) | 1;
+}
+
+/* there's room for one record more: its new size is on the card before it's used: 0, else -1 */
+static int du_grow(DiskUndo *du)
+{
+	if (du_place(du->h.count + 1) <= du->file_size)
+		return 0;
+	const int64_t size = du_place(du->h.count) + GROW;
+	uint8_t none[SECTOR] = { 0 };
+	if (du_io(du->fd, size - SECTOR, none, SECTOR, 1) || fsync(du->fd))
+		return -1;
+	du->file_size = size;
+	return 0;
+}
+
+/* Before the image goes back to the records from at on: the sums of what these pieces are now, in their first records'
+ * order, after the records. If the power goes then, each piece must be that, or what its record has: else it's another
+ * image (a backup was put in its place, say). 0, else -1 */
+static int du_table(DiskUndo *du, uint32_t at)
+{
+	uint32_t *sums = calloc(1, PIECE_BYTES), n = 0;
+	const int fd = open(du->image, O_RDONLY);
+	int bad = !sums || fd < 0;
+	DuRecord r;
+	memset(du->kept, 0, du->pieces / 8 + 1);
+	for (uint32_t i = at; i < du->h.count && !bad; i++) {
+		if (du_get_record(du, i, &r) <= 0 || n == TABLE_SUMS) {
+			bad = 1;
+		} else if (!(du->kept[r.piece / 8] >> (r.piece % 8) & 1)) {
+			du->kept[r.piece / 8] |= 1 << (r.piece % 8);
+			bad = !(sums[n++] = du_piece_sum(du, fd, r.piece));
+		}
+	}
+	bad = bad || du_grow(du);
+	if (!bad) {
+		memset(du->buf, 0, SECTOR);
+		memcpy(du->buf + SECTOR, sums, PIECE_BYTES);
+		r = (DuRecord){ TABLE_MAGIC, du->h.log, du->h.epoch, du->h.count, 0, du_sum(du->buf + SECTOR, PIECE_BYTES), 0 };
+		r.sum = du_sum(&r, offsetof(DuRecord, sum));
+		memcpy(du->buf, &r, sizeof(r));
+		bad = du_io(du->fd, du_place(du->h.count), du->buf, RECORD_BYTES, 1);
+	}
+	bad = bad || fsync(du->fd);
+	if (fd >= 0)
+		close(fd);
+	free(sums);
+	return bad ? -1 : 0;
+}
+
+/* A way back was begun, and cut off: is the image the one it was begun with? 0: it is (changed: its first pieces that have
+ * records); 1: it isn't; -1: that can't be told */
+static int du_half_ours(DiskUndo *du, uint32_t *changed)
+{
+	const uint32_t at = du->h.points[du->h.going_back - 1].at;
+	uint32_t *sums = malloc(PIECE_BYTES), n = 0, others = 0;
+	const int fd = open(du->image, O_RDONLY);
+	int bad = !sums || fd < 0;
+	DuRecord r;
+	*changed = 0;
+	if (!bad) {
+		bad = du_place(du->h.count + 1) > du->file_size || du_io(du->fd, du_place(du->h.count), du->buf, RECORD_BYTES, 0);
+		memcpy(&r, du->buf, sizeof(r));
+		bad = bad || r.magic != TABLE_MAGIC || r.log != du->h.log || r.index != du->h.count ||
+		      r.sum != du_sum(&r, offsetof(DuRecord, sum)) || r.data_sum != du_sum(du->buf + SECTOR, PIECE_BYTES);
+		if (!bad)
+			memcpy(sums, du->buf + SECTOR, PIECE_BYTES);
+	}
+	memset(du->kept, 0, du->pieces / 8 + 1);
+	for (uint32_t i = at; i < du->h.count && !bad; i++) {
+		if (du_get_record(du, i, &r) <= 0 || n == TABLE_SUMS) {
+			bad = 1;
+		} else if (!(du->kept[r.piece / 8] >> (r.piece % 8) & 1)) {
+			du->kept[r.piece / 8] |= 1 << (r.piece % 8);
+			if (r.piece < FIRST)
+				*changed |= 1u << r.piece;
+			const uint32_t is = du_piece_sum(du, fd, r.piece);
+			bad = !is;
+			if (is != sums[n] && is != (r.data_sum | 1)) {
+				others++;
+				du->torn = r.piece + 1;
+			}
+			n++;
+		}
+	}
+	if (fd >= 0)
+		close(fd);
+	free(sums);
+	/* (the one that was being written may be a part of each) */
+	return bad ? -1 : others > 1;
+}
+
 /* the image as it is now, synced: its time, its first pieces */
 static void du_image_now(DiskUndo *du)
 {
@@ -241,9 +350,8 @@ static int du_unsure(DiskUndo *du)
 static int du_ours(const DiskUndo *du, const struct stat *st)
 {
 	const int64_t t = st->st_mtime;
-	/* (a way back that was begun may have taken its time) */
 	return du->h.size == st->st_size &&
-	       (t == du->h.mtime || (du->h.unsure && t >= du->h.since - 2 && t <= du->h.since + (du->h.going_back ? 3600 : 10)));
+	       (t == du->h.mtime || (du->h.unsure && t >= du->h.since - 2 && t <= du->h.since + 10));
 }
 
 /* no records, no points */
@@ -290,8 +398,7 @@ DiskUndo *du_open(const char *image, uint32_t random, uint64_t most)
 	strcpy(du->image, image);
 	du->buf = (uint8_t *)(((uintptr_t)du->mem + 127) & ~(uintptr_t)127);
 	sprintf(du->path, "%s.old", image);
-	struct stat file;
-	int is_new = stat(du->path, &file) != 0;   /* (one that is there and can't be opened isn't made anew) */
+	int is_new = du_missing(du->path);   /* (one that is there and can't be looked at or opened isn't made anew) */
 	du->fd = open(du->path, is_new ? O_RDWR | O_CREAT | O_TRUNC : O_RDWR, 0666);
 	du->file_size = du->fd < 0 ? 0 : lseek(du->fd, 0, SEEK_END);
 	const int found = du->fd < 0 ? -1 : is_new ? 0 : du_get_header(du);
@@ -308,15 +415,15 @@ DiskUndo *du_open(const char *image, uint32_t random, uint64_t most)
 	}
 	du->was_closed = !du->h.open;
 	/* somebody else's changes: what the file has doesn't fit the image any more */
-	int ours = !is_new && du_ours(du, &st);
+	int ours = !is_new && (du->h.going_back ? du->h.size == st.st_size : du_ours(du, &st));
 	if (ours) {
 		uint32_t changed;
-		const int e = du->h.going_back ? 0 : du_find_records(du, &changed);
+		const int e = du->h.going_back ? du_half_ours(du, &changed) : du_find_records(du, &changed);
 		if (e < 0) {
 			du_free(du);
 			return NULL;
 		}
-		ours = du->h.going_back || (!e && du_first(du, NULL, du->h.first, changed));
+		ours = !e && du_first(du, NULL, du->h.first, changed);
 	}
 	du->h.size = st.st_size;
 	du->h.mtime = st.st_mtime;
@@ -354,9 +461,8 @@ int du_forget(const char *image)
 	du->fd = -1;
 	if (du->mem && du->path) {
 		sprintf(du->path, "%s.old", image);
-		struct stat st;
-		if (stat(du->path, &st)) {
-			result = 0;   /* (none) */
+		if (du_missing(du->path)) {
+			result = 0;
 		} else if ((du->fd = open(du->path, O_RDWR)) >= 0) {
 			const int found = du_get_header(du);
 			if (found <= 0) {
@@ -379,6 +485,8 @@ int du_was_closed(const DiskUndo *du) { return du->was_closed; }
 int du_half_way(const DiskUndo *du) { return du->h.going_back != 0; }
 
 uint32_t du_point(const DiskUndo *du, int point) { return du->broken || du->lost ? 0 : du->h.points[point].id; }
+
+uint32_t du_file_id(const DiskUndo *du) { return du->h.points[DU_NEWEST].id; }
 
 uint32_t du_tag(const DiskUndo *du, int point) { return du->h.points[point].tag; }
 
@@ -415,27 +523,35 @@ int du_go_back(DiskUndo *du, int point)
 		if (du_get_record(du, i, &r) <= 0)
 			return -1;
 	if (to.at < du->h.count) {
+		const int again = du->h.going_back != 0;   /* (du_open()'s: the sums are there) */
 		int fd = open(du->image, O_RDWR);
-		if (fd < 0)
+		if (fd < 0 || (!again && du_table(du, to.at))) {
+			if (fd >= 0)
+				close(fd);
 			return -1;
+		}
 		du->h.going_back = point + 1;
-		if (du_unsure(du)) {   /* (from here on: whatever fails, the image's time changes when it's closed) */
+		if (du_put_header(du)) {
 			close(fd);
 			return -1;
 		}
-		/* (a piece may be there more than once: the first is the oldest) */
-		memset(du->kept, 0, du->pieces / 8 + 1);
+		/* (a piece may be there more than once: the first is the oldest. The one that was torn before all others: there's
+		 * one at most then, whenever the power goes) */
 		int bad = 0;
-		for (uint32_t i = to.at; i < du->h.count && !bad; i++) {
-			if (du_get_record(du, i, &r) <= 0) {
-				bad = 1;
-			} else if (!(du->kept[r.piece / 8] >> (r.piece % 8) & 1)) {
-				const int64_t pos = (int64_t)r.piece * PIECE_BYTES;
-				const int64_t left = du->h.size - pos;
-				bad = du_io(fd, pos, du->buf + SECTOR, left < PIECE_BYTES ? left : PIECE_BYTES, 1);
-				du->kept[r.piece / 8] |= 1 << (r.piece % 8);
+		for (int all = !du->torn; all < 2 && !bad; all++) {
+			memset(du->kept, 0, du->pieces / 8 + 1);
+			for (uint32_t i = to.at; i < du->h.count && !bad; i++) {
+				if (du_get_record(du, i, &r) <= 0) {
+					bad = 1;
+				} else if ((all || r.piece + 1 == du->torn) && !(du->kept[r.piece / 8] >> (r.piece % 8) & 1)) {
+					const int64_t pos = (int64_t)r.piece * PIECE_BYTES;
+					const int64_t left = du->h.size - pos;
+					bad = du_io(fd, pos, du->buf + SECTOR, left < PIECE_BYTES ? left : PIECE_BYTES, 1);
+					du->kept[r.piece / 8] |= 1 << (r.piece % 8);
+				}
 			}
 		}
+		du->torn = 0;
 		if (!bad)
 			bad = du_unsure(du);
 		if (fsync(fd))
@@ -498,14 +614,8 @@ int du_before_write(DiskUndo *du, uint64_t sector, int n)
 		r.sum = du_sum(&r, offsetof(DuRecord, sum));
 		if (du_place(du->h.count + 1) > du->most)
 			return du_give_up(du);
-		if (du_place(du->h.count + 1) > du->file_size) {
-			/* (its new size is on the card before a record is there) */
-			const int64_t size = du_place(du->h.count) + GROW;
-			uint8_t none[SECTOR] = { 0 };
-			if (du_io(du->fd, size - SECTOR, none, SECTOR, 1) || fsync(du->fd))
-				return du_give_up(du);
-			du->file_size = size;
-		}
+		if (du_grow(du))
+			return du_give_up(du);
 		memcpy(du->buf, &r, sizeof(r));
 		if (du_io(du->fd, du_place(du->h.count), du->buf, RECORD_BYTES, 1))
 			return du_give_up(du);
