@@ -2635,3 +2635,83 @@ void ide_fill_cmos(IDEIFState *s, void *cmos,
     }
     set(cmos, 0x12, d_0x12);
 }
+
+#ifdef PC_SNAPSHOT
+#include "snapshot.h"
+/* what follows a transfer, by a number (these places are the file's: only add at the end) */
+static EndTransferFunc *const ide_ends[] = {
+    ide_transfer_stop, ide_transfer_stop2, ide_sector_read, ide_sector_read_cb_end, ide_sector_write_cb1,
+    ide_identify_cb, ide_atapi_cmd, ide_atapi_cmd_reply_end,
+};
+#define IDE_ENDS (sizeof(ide_ends) / sizeof(ide_ends[0]))
+
+static void ide_drive_snapshot(IDEState *s, Snapshot *sn)
+{
+    snap_same(sn, s->drive_kind);
+    snap_same(sn, s->nb_sectors);
+    SNAP(s->cylinders); SNAP(s->heads); SNAP(s->sectors); SNAP(s->mult_sectors);
+    SNAP(s->feature); SNAP(s->error); SNAP(s->nsector); SNAP(s->sector); SNAP(s->lcyl); SNAP(s->hcyl);
+    SNAP(s->select); SNAP(s->status); SNAP(s->sense_key); SNAP(s->asc); SNAP(s->cdrom_changed);
+    SNAP(s->packet_transfer_size); SNAP(s->elementary_transfer_size); SNAP(s->io_buffer_index);
+    SNAP(s->lba); SNAP(s->cd_sector_size); SNAP(s->io_nb_sectors); SNAP(s->req_nb_sectors);
+    SNAP(s->data_index); SNAP(s->data_end);
+    snap_same(sn, sizeof(s->io_buffer));
+    SNAP(s->io_buffer);
+    uint32_t end = 0;
+    while (end < IDE_ENDS && ide_ends[end] != s->end_transfer_func)
+        end++;
+    SNAP(end);
+    if (end >= IDE_ENDS)
+        sn->error = 1;
+    /* a write command's sectors gathered so far (0 without IDE_ENABLE_WRITE_GATHER) */
+    int32_t gathered = 0;
+    int64_t from = 0;
+#ifdef IDE_ENABLE_WRITE_GATHER
+    gathered = s->wcount;
+    from = s->wsector;
+#endif
+    SNAP(gathered);
+    SNAP(from);
+    if (sn->error)
+        return;
+    if (gathered) {
+#ifdef IDE_ENABLE_WRITE_GATHER
+        if (!s->wbuf)
+            s->wbuf = malloc(WRITE_GATHER_SECTORS * 512);
+        if (!s->wbuf || gathered < 0 || gathered > WRITE_GATHER_SECTORS) {
+            sn->error = 1;
+            return;
+        }
+        snap_bytes(sn, s->wbuf, gathered * 512);
+#else
+        sn->error = 1;
+#endif
+    }
+    if (sn->loading) {
+        s->end_transfer_func = ide_ends[end];
+#ifdef IDE_ENABLE_WRITE_GATHER
+        s->wcount = gathered;
+        s->wsector = from;
+#endif
+#ifdef IDE_ENABLE_READ_GATHER
+        s->rcount = 0; /* (read again) */
+#endif
+    }
+}
+
+void ide_snapshot(IDEIFState *s, Snapshot *sn)
+{
+    if (!snap_section(sn, "IDE ", 1))
+        return;
+    uint8_t cur = s->cur_drive == s->drives[1] && s->drives[1];
+    SNAP(s->cmd);
+    SNAP(cur);
+    for (int i = 0; i < 2; i++) {
+        snap_same(sn, s->drives[i] != NULL);
+        if (s->drives[i])
+            ide_drive_snapshot(s->drives[i], sn);
+    }
+    if (sn->loading)
+        s->cur_drive = s->drives[cur & 1];
+}
+#endif

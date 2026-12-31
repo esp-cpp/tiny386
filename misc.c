@@ -604,3 +604,38 @@ int emulink_data_read_string(void *s, uint8_t *buf, int size, int count)
 	e->status = -1;
 	return count;
 }
+
+#ifdef PC_SNAPSHOT
+#include "snapshot.h"
+void u8250_snapshot(U8250 *s, Snapshot *sn)
+{
+	if (!snap_section(sn, "UART", 1))
+		return;
+	SNAP(s->dll); SNAP(s->dlh); SNAP(s->lcr); SNAP(s->ier); SNAP(s->mcr); SNAP(s->ioready); SNAP(s->in);
+}
+
+void cmos_snapshot(CMOS *s, Snapshot *sn)
+{
+	if (!snap_section(sn, "CMOS", 1))
+		return;
+	/* (its timer is the host's: how long until the next interrupt) */
+	uint32_t left = s->irq_timeout - cmos_get_timer(s);
+	SNAP(s->data); SNAP(s->index); SNAP(s->irq_period); SNAP(left);
+	if (sn->loading)
+		s->irq_timeout = cmos_get_timer(s) + left;
+}
+
+void emulink_snapshot(EMULINK *e, Snapshot *sn)
+{
+	if (!snap_section(sn, "EMUL", 1))
+		return;
+	SNAP(e->status); SNAP(e->cmd); SNAP(e->args); SNAP(e->argi); SNAP(e->dataleft);
+	for (int i = 0; i < 2; i++) {
+		int32_t at = e->fdd[i] ? (int32_t)ftell(e->fdd[i]) : -1;
+		snap_same(sn, e->fdd[i] != NULL);
+		SNAP(at);
+		if (sn->loading && !sn->error && e->fdd[i])
+			fseek(e->fdd[i], at, SEEK_SET);
+	}
+}
+#endif

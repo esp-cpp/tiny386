@@ -125,6 +125,15 @@ PC *pc_new(SimpleFBDrawFunc *redraw, void *redraw_data,
 void pc_vga_step(void *o);
 void pc_step(PC *pc);
 
+#ifdef PC_SNAPSHOT
+#include "snapshot.h"
+/* The whole machine written or read, between two pc_step()s and with no other task at its devices: 0, else -1. Read into
+ * a machine that pc_new() made from the same configuration; after an error there it is of no use any more. */
+int pc_snapshot(PC *pc, Snapshot *sn);
+/* the platform's: get_uticks() is this now, and goes on from it */
+void set_uticks(uint32_t now);
+#endif
+
 void mixer_callback(void *opaque, uint8_t *stream, int free);
 
 int parse_conf_ini(void* user, const char* section,

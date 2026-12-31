@@ -361,3 +361,19 @@ PicState2 *i8259_init(void (*raise_fn)(void *, PicState2 *s), void *obj)
 	s->obj = obj;
 	return s;
 }
+
+#ifdef PC_SNAPSHOT
+#include "snapshot.h"
+void i8259_snapshot(PicState2 *s, Snapshot *sn)
+{
+	if (!snap_section(sn, "PIC ", 1))
+		return;
+	for (int i = 0; i < 2; i++) {
+		PicState *p = &s->pics[i];
+		SNAP(p->last_irr); SNAP(p->irr); SNAP(p->imr); SNAP(p->isr);
+		SNAP(p->priority_add); SNAP(p->irq_base); SNAP(p->read_reg_select); SNAP(p->poll);
+		SNAP(p->special_mask); SNAP(p->init_state); SNAP(p->auto_eoi); SNAP(p->rotate_on_auto_eoi);
+		SNAP(p->special_fully_nested_mode); SNAP(p->init4); SNAP(p->single_mode);
+	}
+}
+#endif

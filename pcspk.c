@@ -156,3 +156,15 @@ PCSpkState *pcspk_init(PITState *pit)
 //    register_ioport_write(0x61, 1, 1, pcspk_ioport_write, s);
     return s;
 }
+
+#ifdef PC_SNAPSHOT
+#include "snapshot.h"
+void pcspk_snapshot(PCSpkState *s, Snapshot *sn)
+{
+    if (!snap_section(sn, "SPKR", 1))
+        return;
+    SNAP(s->data_on); SNAP(s->dummy_refresh_clock); SNAP(s->active_out);
+    if (sn->loading)
+        s->pit_count = s->samples = s->play_pos = 0;   /* (its samples are made again) */
+}
+#endif

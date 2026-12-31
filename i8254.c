@@ -408,3 +408,19 @@ int pit_get_mode(PITState *pit, int channel)
 	PITChannelState *s = &pit->channels[channel];
 	return pit_mode(s);
 }
+
+#ifdef PC_SNAPSHOT
+#include "snapshot.h"
+void i8254_snapshot(PITState *s, Snapshot *sn)
+{
+	if (!snap_section(sn, "PIT ", 1))
+		return;
+	for (int i = 0; i < 3; i++) {
+		PITChannelState *c = &s->channels[i];
+		SNAP(c->count); SNAP(c->latched_count); SNAP(c->count_latched); SNAP(c->status_latched); SNAP(c->status);
+		SNAP(c->read_state); SNAP(c->write_state); SNAP(c->write_latch); SNAP(c->rw_mode); SNAP(c->mode);
+		SNAP(c->bcd); SNAP(c->gate); SNAP(c->reload_pending); SNAP(c->stopped_count);
+		SNAP(c->count_load_time); SNAP(c->last_irq_count);   /* (get_uticks()'s, which goes on from the snapshot's) */
+	}
+}
+#endif
