@@ -28,7 +28,7 @@ static uint32_t rnd(uint32_t n) {
 static jmp_buf power;
 static long cut = -1;
 static int fds[16], fd_dirty[16], fd_image[16];
-static long image_time = 1000, clock_now = 1000;   // (FAT's times: 2 s)
+static long image_time = 1600000000, clock_now = 1600000000;   // (FAT's times: 2 s)
 time_t t_time(time_t *t) { return clock_now; }
 static unsigned long writes, cuts;
 static void lights_out(void) {
@@ -130,7 +130,7 @@ int main(void) {
   // (what its clusters had before: another image's file, say. Here: nothing)
   copies[DU_SHUTDOWN].id = 1;
   memcpy(copies[DU_SHUTDOWN].was, now, BYTES);
-  static unsigned long backs[3], finished, foreign, sessions, torn;
+  static unsigned long backs[3], full, finished, foreign, sessions, torn;
   static volatile int back_to = -1;        // (a way back begun)
   static volatile int pending = 0;         // (1: a shutdown, 2: a snapshot, being written into the header; 3: the snapshots dropped)
   static volatile int ended = 1;           // how the last session did: 1 closed, 0 cut off, -1 while it was opened or closed (either)
@@ -165,7 +165,8 @@ int main(void) {
     }
     const int last = ended;
     if (last == 1) ended = -1;
-    du = du_open(kImage, rnd(0));
+    const uint64_t most = rnd(8) ? 1u << 30 : 6u << 20;
+    du = du_open(kImage, rnd(0), most);
     must(du != NULL, "du_open");
     sessions++;
     whole(disk);
@@ -198,6 +199,8 @@ int main(void) {
         if (anew) copies[2].id = copies[1].id = 0;
       } else if (pending == 3 && !du_point(du, DU_NEWEST)) {
         copies[0].id = copies[1].id = 0;
+      } else if (pending == 4 && !du_point(du, DU_NEWEST) && !du_point(du, DU_SHUTDOWN)) {
+        copies[0].id = copies[1].id = copies[2].id = 0;
       }
       pending = 0;
     }
@@ -232,7 +235,16 @@ int main(void) {
       const uint32_t n = 1 + rnd(rnd(4) ? 16 : 128), s = rnd(rnd(3) ? 1200 : SECTORS - n);
       static uint8_t data[128 * 512];
       for (uint32_t i = 0; i < n * 128; i++) ((uint32_t *)data)[i] = rnd(0);
-      must(du_before_write(du, s, n) == 0, "du_before_write");
+      pending = 4;
+      if (du_before_write(du, s, n)) {   // (the file has all it may: no point any more)
+        must(most == 6u << 20, "du_before_write");
+        for (int i = 0; i < DU_POINTS; i++) {
+          must(du_point(du, i) == 0, "a point without its pieces");
+          copies[i].id = 0;
+        }
+        full++;
+      }
+      pending = 0;
       lseek(image_fd, s * 512, SEEK_SET);
       writing.sector = s;
       writing.n = n;
@@ -255,9 +267,8 @@ int main(void) {
     } else if (end < 4) {
       copies[3].id = next_id++;
       memcpy(copies[3].was, now, BYTES);
-      const uint64_t most = rnd(8) ? 1u << 30 : 1u << 20;
       pending = 2;
-      du_snapshot(du, copies[3].id, most);
+      du_snapshot(du, copies[3].id);
       pending = 0;
       uint8_t *p = copies[1].was;
       const int anew = !du_point(du, DU_SHUTDOWN) && copies[2].id;
@@ -272,7 +283,7 @@ int main(void) {
     cut = -1;
   }
   printf("undotest: seed %ld fine: %lu sessions, %lu writes, %lu power cuts (%lu in a write to the image), %lu times others' changes; "
-         "back to the newest %lu, the older %lu, the shutdown %lu, %lu begun and finished later\n",
-         seed, sessions, writes, cuts, torn, foreign, backs[0], backs[1], backs[2], finished);
+         "back to the newest %lu, the older %lu, the shutdown %lu, %lu begun and finished later; %lu writes with a full file\n",
+         seed, sessions, writes, cuts, torn, foreign, backs[0], backs[1], backs[2], finished, full);
   return 0;
 }

@@ -620,8 +620,8 @@ void cmos_snapshot(CMOS *s, Snapshot *sn)
 		return;
 	/* (its timer is the host's: how long until the next interrupt) */
 	uint32_t left = s->irq_timeout - cmos_get_timer(s);
-	SNAP(s->data); SNAP(s->index); SNAP(s->irq_period); SNAP(left);
-	if (sn->loading)
+	SNAP(s->data); SNAP(s->index); SNAP(s->irq_period); SNAP_LOCAL(left);
+	if (sn->mode == SNAP_LOAD)
 		s->irq_timeout = cmos_get_timer(s) + left;
 }
 
@@ -633,8 +633,8 @@ void emulink_snapshot(EMULINK *e, Snapshot *sn)
 	for (int i = 0; i < 2; i++) {
 		int32_t at = e->fdd[i] ? (int32_t)ftell(e->fdd[i]) : -1;
 		snap_same(sn, e->fdd[i] != NULL);
-		SNAP(at);
-		if (sn->loading && !sn->error && e->fdd[i])
+		SNAP_LOCAL(at);
+		if (sn->mode == SNAP_LOAD && !sn->error && e->fdd[i])
 			fseek(e->fdd[i], at, SEEK_SET);
 	}
 }

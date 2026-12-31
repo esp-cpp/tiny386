@@ -1312,9 +1312,9 @@ void ne2000_snapshot(NE2000State *s, Snapshot *sn)
         return;
     uint8_t isr = s->isr;
     SNAP(s->cmd); SNAP(s->start); SNAP(s->stop); SNAP(s->boundary); SNAP(s->tsr); SNAP(s->tpsr); SNAP(s->tcnt);
-    SNAP(s->rcnt); SNAP(s->rsar); SNAP(s->rsr); SNAP(s->rxcr); SNAP(isr); SNAP(s->dcfg); SNAP(s->imr);
+    SNAP(s->rcnt); SNAP(s->rsar); SNAP(s->rsr); SNAP(s->rxcr); SNAP_LOCAL(isr); SNAP(s->dcfg); SNAP(s->imr);
     SNAP(s->phys); SNAP(s->curpag); SNAP(s->mult); SNAP(s->macaddr); SNAP(s->mem);
-    if (sn->loading)
+    if (sn->mode == SNAP_LOAD)
         s->isr = isr;
 }
 #endif

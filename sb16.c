@@ -1634,7 +1634,7 @@ void sb16_snapshot(SB16State *s, Snapshot *sn)
         return;
     int32_t fmt = s->fmt;
     SNAP(s->irq); SNAP(s->dma); SNAP(s->hdma);
-    SNAP(s->in_index); SNAP(s->out_data_len); SNAP(s->fmt_stereo); SNAP(s->fmt_signed); SNAP(s->fmt_bits); SNAP(fmt);
+    SNAP(s->in_index); SNAP(s->out_data_len); SNAP(s->fmt_stereo); SNAP(s->fmt_signed); SNAP(s->fmt_bits); SNAP_LOCAL(fmt);
     SNAP(s->dma_auto); SNAP(s->block_size); SNAP(s->fifo); SNAP(s->freq); SNAP(s->time_const); SNAP(s->speaker);
     SNAP(s->needed_bytes); SNAP(s->cmd); SNAP(s->use_hdma); SNAP(s->highspeed); SNAP(s->can_write); SNAP(s->v2x6);
     SNAP(s->csp_param); SNAP(s->csp_value); SNAP(s->csp_mode); SNAP(s->csp_regs); SNAP(s->csp_index);
@@ -1644,6 +1644,7 @@ void sb16_snapshot(SB16State *s, Snapshot *sn)
     snap_same(sn, AUDIO_BUF_LEN);
     SNAP(s->audio_buf); SNAP(s->audio_p); SNAP(s->audio_q); SNAP(s->active_out);
     SNAP(s->mixer_nreg); SNAP(s->mixer_regs); SNAP(s->e2_valadd); SNAP(s->e2_valxor);
-    s->fmt = fmt;
+    if (sn->mode == SNAP_LOAD)
+        s->fmt = fmt;
 }
 #endif

@@ -21,8 +21,9 @@ enum { DU_NEWEST, DU_OLDER, DU_SHUTDOWN, DU_POINTS };
 typedef int DiskUndoRead(void *user, uint64_t sector, uint8_t *buf, int n);
 
 /* The image's file, made if there's none. NULL: no memory, no such image, or no place for the file. random: any number
- * that is another one each time */
-DiskUndo *du_open(const char *image, uint32_t random);
+ * that is another one each time. most: bytes the file may have: with more, there's no way back until the next point; with more than half
+ * of them at a snapshot, it begins anew, and only that point stays */
+DiskUndo *du_open(const char *image, uint32_t random, uint64_t most);
 /* How the last session ended: 1: with du_close(); 0: it was cut off, the image went on after the last point */
 int du_was_closed(const DiskUndo *du);
 /* The point's id (0: there's no such point), the pieces that go back for it */
@@ -37,9 +38,9 @@ void du_reader(DiskUndo *du, DiskUndoRead *read, void *user);
 int du_before_write(DiskUndo *du, uint64_t sector, int n);
 
 /* The points: Windows was shut down (the others go); a snapshot with this id was written (the newest one becomes the
- * older one). most: with more bytes than that in the file, it begins anew: then only the new point stays */
+ * older one). du_point() says if it is there: not if the card failed */
 void du_shut_down(DiskUndo *du);
-void du_snapshot(DiskUndo *du, uint32_t id, uint64_t most);
+void du_snapshot(DiskUndo *du, uint32_t id);
 /* no snapshot counts any more (the machine was started without) */
 void du_drop_snapshots(DiskUndo *du);
 /* Before the image is synced or closed after writes, and after: its time changes, by us */

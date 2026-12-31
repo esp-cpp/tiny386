@@ -1999,6 +1999,11 @@ typedef enum {
 #endif
 #endif
 
+#ifdef DISK_UNDO
+#include "diskundo.h"
+#include <unistd.h>
+#endif
+
 typedef struct BlockDeviceFile {
     FILE *f;
 #ifdef IDE_ENABLE_READ_HANDLE
@@ -2008,6 +2013,9 @@ typedef struct BlockDeviceFile {
     int32_t cache_line[DC_LINES];        /* the line in each (sector / DC_LINE), -1 none */
     uint32_t cache_used[DC_LINES], cache_tick;
 #endif
+#endif
+#ifdef DISK_UNDO
+    struct DiskUndo *undo;
 #endif
     int start_offset;
     int cylinders, heads, sectors;
@@ -2165,6 +2173,10 @@ static int bf_write_async(BlockDevice *bs,
         ret = -1; /* error */
         break;
     case BF_MODE_RW:
+#ifdef DISK_UNDO
+        if (bf->undo)
+            du_before_write(bf->undo, sector_num, n);
+#endif
 #ifdef IDE_ENABLE_READ_HANDLE
         if (bf->fr) {
             ret = bf_transfer(fileno(bf->f), bf->start_offset + (off_t)sector_num * SECTOR_SIZE,
@@ -2533,6 +2545,35 @@ int ide_attach(IDEIFState *s, int drive, const char *filename)
     return 0;
 }
 
+#ifdef DISK_UNDO
+static BlockDeviceFile *ide_image(IDEIFState *s, int drive)
+{
+    IDEState *d = s->drives[drive];
+    return d && d->drive_kind == IDE_HD && d->bs->write_async == bf_write_async ? d->bs->opaque : NULL;
+}
+
+static int ide_undo_read(void *user, uint64_t sector, uint8_t *buf, int n)
+{
+    return bf_read_async(user, sector, buf, n, NULL, NULL);
+}
+
+int ide_set_undo(IDEIFState *s, int drive, DiskUndo *undo)
+{
+    BlockDeviceFile *bf = ide_image(s, drive);
+    if (!bf || bf->mode != BF_MODE_RW || bf->start_offset)
+        return -1;
+    du_reader(undo, ide_undo_read, s->drives[drive]->bs);
+    bf->undo = undo;
+    return 0;
+}
+
+int ide_sync(IDEIFState *s, int drive)
+{
+    BlockDeviceFile *bf = ide_image(s, drive);
+    return bf && bf->f && fflush(bf->f) == 0 && fsync(fileno(bf->f)) == 0 ? 0 : -1;
+}
+#endif
+
 int ide_attach_cd(IDEIFState *s, int drive, const char *filename)
 {
     assert(MAX_MULT_SECTORS >= 4);
@@ -2660,7 +2701,7 @@ static void ide_drive_snapshot(IDEState *s, Snapshot *sn)
     uint32_t end = 0;
     while (end < IDE_ENDS && ide_ends[end] != s->end_transfer_func)
         end++;
-    SNAP(end);
+    SNAP_LOCAL(end);
     if (end >= IDE_ENDS)
         sn->error = 1;
     /* a write command's sectors gathered so far (0 without IDE_ENABLE_WRITE_GATHER) */
@@ -2670,8 +2711,8 @@ static void ide_drive_snapshot(IDEState *s, Snapshot *sn)
     gathered = s->wcount;
     from = s->wsector;
 #endif
-    SNAP(gathered);
-    SNAP(from);
+    SNAP_LOCAL(gathered);
+    SNAP_LOCAL(from);
     if (sn->error)
         return;
     if (gathered) {
@@ -2687,7 +2728,7 @@ static void ide_drive_snapshot(IDEState *s, Snapshot *sn)
         sn->error = 1;
 #endif
     }
-    if (sn->loading) {
+    if (sn->mode == SNAP_LOAD) {
         s->end_transfer_func = ide_ends[end];
 #ifdef IDE_ENABLE_WRITE_GATHER
         s->wcount = gathered;
@@ -2705,13 +2746,13 @@ void ide_snapshot(IDEIFState *s, Snapshot *sn)
         return;
     uint8_t cur = s->cur_drive == s->drives[1] && s->drives[1];
     SNAP(s->cmd);
-    SNAP(cur);
+    SNAP_LOCAL(cur);
     for (int i = 0; i < 2; i++) {
         snap_same(sn, s->drives[i] != NULL);
         if (s->drives[i])
             ide_drive_snapshot(s->drives[i], sn);
     }
-    if (sn->loading)
+    if (sn->mode == SNAP_LOAD)
         s->cur_drive = s->drives[cur & 1];
 }
 #endif

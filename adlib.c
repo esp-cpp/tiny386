@@ -220,7 +220,7 @@ void adlib_snapshot(AdlibState *s, Snapshot *sn)
     if (!snap_section(sn, "OPL2", 1))
         return;
     SNAP(s->active); SNAP(s->regs); SNAP(s->reg); SNAP(s->ticking);
-    if (!sn->loading || sn->error)
+    if (sn->mode != SNAP_LOAD || sn->error)
         return;
     /* the registers written again, in an order that works: the modes, the operators, the notes' pitches, the notes
        (which begin anew), the rhythm; the timers last. (The synthesizer's own state is full of pointers) */

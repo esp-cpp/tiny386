@@ -637,7 +637,7 @@ void pci_snapshot(I440FXState *s, Snapshot *sn)
             continue;
         snap_same(sn, i);
         SNAP(d->config);
-        if (sn->loading && !sn->error) {
+        if (sn->mode == SNAP_LOAD && !sn->error) {
             /* (the regions where the configuration has them) */
             for (int k = 0; k < PCI_NUM_REGIONS; k++) {
                 PCIIORegion *r = &d->io_regions[k];

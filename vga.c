@@ -2781,8 +2781,8 @@ void vga_snapshot(VGAState *s, Snapshot *sn)
     SNAP(s->st00); SNAP(s->st01); SNAP(s->dac_state); SNAP(s->dac_sub_index); SNAP(s->dac_read_index);
     SNAP(s->dac_write_index); SNAP(s->dac_8bit); SNAP(s->dac_cache); SNAP(s->palette); SNAP(s->bank_offset);
     SNAP(s->latch); SNAP(s->vbe_index); SNAP(s->vbe_regs); SNAP(s->vbe_start_addr); SNAP(s->vbe_line_offset);
-    snap_same(sn, s->vga_ram_size);
-    snap_bytes(sn, s->vga_ram, s->vga_ram_size);
+    if (sn->mode == SNAP_CHECK)
+        return;
     s->graphic_mode = 3;   /* (none of vga_refresh()'s: the whole picture is drawn next, both ways) */
 }
 #endif

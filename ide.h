@@ -32,6 +32,11 @@ IDEIFState *ide_allocate(int irq, void *pic, void (*set_irq)(void *pic, int irq,
 int ide_attach(IDEIFState *s, int drive, const char *filename);
 int ide_attach_cd(IDEIFState *s, int drive, const char *filename);
 void ide_change_cd(IDEIFState *sif, int drive, const char *filename);
+/* DISK_UNDO: a way back for the image of a hard disk (diskundo.h), before the machine runs: 0; -1: none for this one */
+struct DiskUndo;
+int ide_set_undo(IDEIFState *s, int drive, struct DiskUndo *undo);
+/* its image's writes are on the card, its file's time is the last one's: 0 */
+int ide_sync(IDEIFState *s, int drive);
 
 void ide_data_writew(void *opaque, uint32_t val);
 uint32_t ide_data_readw(void *opaque);

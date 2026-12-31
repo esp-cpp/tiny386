@@ -5604,29 +5604,31 @@ void cpui386_snapshot(CPUI386 *cpu, Snapshot *sn)
 	snap_same(sn, cpu->gen);
 	snap_same(sn, cpu->fpu != NULL);
 	snap_same(sn, cpu->phys_mem_last);
-	if (!sn->loading) {
+	if (sn->mode == SNAP_SAVE) {
 		refresh_flags(cpu);   /* (all of them in flags: how the last ones are to be worked out isn't kept) */
 		cpu->cc.mask = 0;
 	}
 	for (int i = 0; i < 8; i++) {
 		u32 r = REGi(i);
-		SNAP(r);
-		if (sn->loading) REGi(i) = r;
+		SNAP_LOCAL(r);
+		if (sn->mode == SNAP_LOAD) REGi(i) = r;
 	}
 	SNAP(cpu->ip); SNAP(cpu->next_ip); SNAP(cpu->flags); SNAP(cpu->cpl); SNAP(cpu->code16); SNAP(cpu->sp_mask);
 	SNAP(cpu->halt); SNAP(cpu->seg); SNAP(cpu->idt); SNAP(cpu->gdt);
 	SNAP(cpu->cr0); SNAP(cpu->cr2); SNAP(cpu->cr3); SNAP(cpu->dr);
 	SNAP(cpu->rom_addr); SNAP(cpu->rom_size);
 	int64_t cycle = cpu->cycle;
-	SNAP(cycle);
+	SNAP_LOCAL(cycle);
 	SNAP(cpu->excno); SNAP(cpu->excerr); SNAP(cpu->intr);
 	SNAP(cpu->sysenter.cs); SNAP(cpu->sysenter.eip); SNAP(cpu->sysenter.esp);
 	if (cpu->fpu)
 		fpu_snapshot(cpu->fpu, sn);
-	if (sn->loading) {
+	if (sn->mode == SNAP_LOAD) {
 		cpu->cycle = cycle;
 		cpu->cc.mask = 0;
 	}
+	if (sn->mode == SNAP_CHECK)
+		return;
 	/* (the TLB is empty after it both ways, so that the machine saved and the one loaded go on alike) */
 	cpu->ifetch.paddr = 0;
 	tlb_clear(cpu);

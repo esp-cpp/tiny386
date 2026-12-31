@@ -62,7 +62,8 @@ struct DiskUndo {
 	uint8_t *kept;         /* a bit per piece: in the file since the last point */
 	uint8_t *buf, *mem;    /* a record */
 	int was_closed;
-	int broken;            /* no way back any more */
+	int broken;            /* no way back any more (the header has no points then, if it could be written) */
+	uint64_t most;
 	DiskUndoRead *read;
 	void *user;
 };
@@ -148,6 +149,9 @@ static int du_unsure(DiskUndo *du)
 {
 	du->h.unsure = 1;
 	du->h.since = time(NULL);
+	/* (FAT's years begin in 1980: a clock that was never set, in January 1970, is one in January 1980 there) */
+	if (du->h.since < 365 * 86400)
+		du->h.since += 315532800;
 	return du_put_header(du);
 }
 
@@ -179,7 +183,7 @@ static void du_free(DiskUndo *du)
 	free(du);
 }
 
-DiskUndo *du_open(const char *image, uint32_t random)
+DiskUndo *du_open(const char *image, uint32_t random, uint64_t most)
 {
 	struct stat st;
 	if (stat(image, &st) || st.st_size < PIECE_BYTES)
@@ -188,6 +192,7 @@ DiskUndo *du_open(const char *image, uint32_t random)
 	if (!du)
 		return NULL;
 	du->fd = -1;
+	du->most = most;
 	du->pieces = (st.st_size + PIECE_BYTES - 1) / PIECE_BYTES;
 	du->image = malloc(strlen(image) + 1);
 	du->kept = calloc(1, du->pieces / 8 + 1);
@@ -343,6 +348,8 @@ int du_before_write(DiskUndo *du, uint64_t sector, int n)
 			return du_give_up(du);
 		DuRecord r = { RECORD_MAGIC, du->h.log, du->h.epoch, du->h.count, p, du_sum(du->buf + SECTOR, PIECE_BYTES), 0 };
 		r.sum = du_sum(&r, offsetof(DuRecord, sum));
+		if (du_place(du->h.count + 1) > du->most)
+			return du_give_up(du);
 		if (du_place(du->h.count + 1) > du->file_size) {
 			/* (its new size is on the card before a record is there) */
 			const int64_t size = du_place(du->h.count) + GROW;
@@ -368,9 +375,9 @@ void du_shut_down(DiskUndo *du)
 	du_put_header(du);
 }
 
-void du_snapshot(DiskUndo *du, uint32_t id, uint64_t most)
+void du_snapshot(DiskUndo *du, uint32_t id)
 {
-	const int anew = du->broken || (uint64_t)du->h.count * RECORD_BYTES > most;
+	const int anew = du->broken || (uint64_t)du->h.count * RECORD_BYTES > du->most / 2;
 	if (anew) {
 		du_empty(du);
 		du->broken = 0;
@@ -384,31 +391,25 @@ void du_snapshot(DiskUndo *du, uint32_t id, uint64_t most)
 void du_drop_snapshots(DiskUndo *du)
 {
 	du->h.points[DU_NEWEST] = du->h.points[DU_OLDER] = (DuPoint){ 0, 0 };
-	if (!du->broken)
-		du_put_header(du);
+	du_put_header(du);
 }
 
 void du_syncing(DiskUndo *du)
 {
-	if (!du->broken)
-		du_unsure(du);
+	du_unsure(du);
 }
 
 void du_synced(DiskUndo *du)
 {
-	if (!du->broken) {
-		du_image_time(du);
-		du->h.unsure = 0;
-		du_put_header(du);
-	}
+	du_image_time(du);   /* (for a point that begins anew as well) */
+	du->h.unsure = 0;
+	du_put_header(du);
 }
 
 void du_close(DiskUndo *du)
 {
-	if (!du->broken) {
-		du->h.open = 0;
-		du_put_header(du);
-	}
+	du->h.open = 0;
+	du_put_header(du);
 	du_free(du);
 }
 #endif

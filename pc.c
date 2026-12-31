@@ -1109,17 +1109,32 @@ void pcspk_snapshot(PCSpkState *s, Snapshot *sn);
 void cpui386_forget_code(CPUI386 *cpu);
 #endif
 
+/* the RAM, but for the hole at 0xa0000, where the machine's own structures are (pcmalloc()), and the VGA's */
+int pc_snapshot_memory(PC *pc, Snapshot *sn)
+{
+	const long low = pc->phys_mem_size < 0xa0000 ? pc->phys_mem_size : 0xa0000;
+	snap_bytes(sn, pc->phys_mem, low);
+	if (pc->phys_mem_size > 0xc0000)
+		snap_bytes(sn, pc->phys_mem + 0xc0000, pc->phys_mem_size - 0xc0000);
+	snap_bytes(sn, pc->vga_mem, pc->vga_mem_size);
+	return sn->error ? -1 : 0;
+}
+
 int pc_snapshot(PC *pc, Snapshot *sn)
 {
 	if (!snap_section(sn, "PC  ", 1))
 		return -1;
+	snap_same(sn, pc->phys_mem_size);
+	snap_same(sn, pc->vga_mem_size);
 	/* the clock first: the devices' times are its */
-	uint32_t now = get_uticks();
-	SNAP(now);
-	if (sn->loading && !sn->error)
+	uint32_t now = get_uticks(), start = pc->boot_start_time;
+	SNAP_LOCAL(now);
+	SNAP_LOCAL(start);
+	if (sn->mode == SNAP_LOAD && !sn->error) {
 		set_uticks(now);
-	uint32_t start = pc->boot_start_time;
-	SNAP(start); SNAP(pc->port92); SNAP(pc->shutdown_state); SNAP(pc->reset_request);
+		pc->boot_start_time = start;
+	}
+	SNAP(pc->port92); SNAP(pc->shutdown_state); SNAP(pc->reset_request);
 	cpui386_snapshot(pc->cpu, sn);
 	i8259_snapshot(pc->pic, sn);
 	i8254_snapshot(pc->pit, sn);
@@ -1137,20 +1152,13 @@ int pc_snapshot(PC *pc, Snapshot *sn)
 	i8257_snapshot(pc->isa_hdma, sn);
 	sb16_snapshot(pc->sb16, sn);
 	pcspk_snapshot(pc->pcspk, sn);
-	/* the RAM, but for the hole at 0xa0000, where the machine's own structures are (pcmalloc()) */
-	snap_section(sn, "RAM ", 1);
-	snap_same(sn, pc->phys_mem_size);
-	const long low = pc->phys_mem_size < 0xa0000 ? pc->phys_mem_size : 0xa0000;
-	snap_bytes(sn, pc->phys_mem, low);
-	if (pc->phys_mem_size > 0xc0000)
-		snap_bytes(sn, pc->phys_mem + 0xc0000, pc->phys_mem_size - 0xc0000);
 	snap_section(sn, "END ", 1);
-	if (sn->loading)
-		pc->boot_start_time = start;
-	pc->vga_dirty = 1;
+	if (sn->mode != SNAP_CHECK) {
+		pc->vga_dirty = 1;
 #ifdef USE_FAST
-	cpui386_forget_code(pc->cpu);
+		cpui386_forget_code(pc->cpu);
 #endif
+	}
 	return sn->error ? -1 : 0;
 }
 #endif
