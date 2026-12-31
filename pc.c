@@ -1085,3 +1085,81 @@ int parse_conf_ini(void* user, const char* section,
 #undef NAME
 	return 1;
 }
+
+#ifdef PC_SNAPSHOT
+#include "snapshot.h"
+#ifndef USE_CPUABS
+void cpui386_snapshot(CPUI386 *cpu, Snapshot *sn);
+void i8259_snapshot(PicState2 *s, Snapshot *sn);
+void i8254_snapshot(PITState *s, Snapshot *sn);
+void u8250_snapshot(U8250 *s, Snapshot *sn);
+void cmos_snapshot(CMOS *s, Snapshot *sn);
+void emulink_snapshot(EMULINK *s, Snapshot *sn);
+void ide_snapshot(IDEIFState *s, Snapshot *sn);
+void pci_snapshot(I440FXState *s, Snapshot *sn);
+void vga_snapshot(VGAState *s, Snapshot *sn);
+void i8042_snapshot(KBDState *s, Snapshot *sn);
+void adlib_snapshot(AdlibState *s, Snapshot *sn);
+void ne2000_snapshot(NE2000State *s, Snapshot *sn);
+void i8257_snapshot(I8257State *s, Snapshot *sn);
+void sb16_snapshot(SB16State *s, Snapshot *sn);
+void pcspk_snapshot(PCSpkState *s, Snapshot *sn);
+
+#ifdef USE_FAST
+void cpui386_forget_code(CPUI386 *cpu);
+#endif
+
+/* the RAM, but for the hole at 0xa0000, where the machine's own structures are (pcmalloc()), and the VGA's */
+int pc_snapshot_memory(PC *pc, Snapshot *sn)
+{
+	const long low = pc->phys_mem_size < 0xa0000 ? pc->phys_mem_size : 0xa0000;
+	snap_bytes(sn, pc->phys_mem, low);
+	if (pc->phys_mem_size > 0xc0000)
+		snap_bytes(sn, pc->phys_mem + 0xc0000, pc->phys_mem_size - 0xc0000);
+	snap_bytes(sn, pc->vga_mem, pc->vga_mem_size);
+	return sn->error ? -1 : 0;
+}
+
+int pc_snapshot(PC *pc, Snapshot *sn)
+{
+	if (!snap_section(sn, "PC  ", 1))
+		return -1;
+	snap_same(sn, pc->phys_mem_size);
+	snap_same(sn, pc->vga_mem_size);
+	/* the clock first: the devices' times are its */
+	uint32_t now = get_uticks(), start = pc->boot_start_time;
+	SNAP_LOCAL(now);
+	SNAP_LOCAL(start);
+	if (sn->mode == SNAP_LOAD && !sn->error) {
+		set_uticks(now);
+		pc->boot_start_time = start;
+	}
+	SNAP(pc->port92); SNAP(pc->shutdown_state); SNAP(pc->reset_request);
+	cpui386_snapshot(pc->cpu, sn);
+	i8259_snapshot(pc->pic, sn);
+	i8254_snapshot(pc->pit, sn);
+	u8250_snapshot(pc->serial, sn);
+	cmos_snapshot(pc->cmos, sn);
+	ide_snapshot(pc->ide, sn);
+	ide_snapshot(pc->ide2, sn);
+	pci_snapshot(pc->i440fx, sn);
+	vga_snapshot(pc->vga, sn);
+	emulink_snapshot(pc->emulink, sn);
+	i8042_snapshot(pc->i8042, sn);
+	adlib_snapshot(pc->adlib, sn);
+	ne2000_snapshot(pc->ne2000, sn);
+	i8257_snapshot(pc->isa_dma, sn);
+	i8257_snapshot(pc->isa_hdma, sn);
+	sb16_snapshot(pc->sb16, sn);
+	pcspk_snapshot(pc->pcspk, sn);
+	snap_section(sn, "END ", 1);
+	if (sn->mode != SNAP_CHECK) {
+		pc->vga_dirty = 1;
+#ifdef USE_FAST
+		cpui386_forget_code(pc->cpu);
+#endif
+	}
+	return sn->error ? -1 : 0;
+}
+#endif
+#endif

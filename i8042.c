@@ -1100,3 +1100,28 @@ PS2MouseState *ps2_mouse_init(void (*update_irq)(void *, int), void *update_arg)
     ps2_reset(&s->common);
     return s;
 }
+
+#ifdef PC_SNAPSHOT
+#include "snapshot.h"
+static void ps2_snapshot(PS2State *s, Snapshot *sn)
+{
+    SNAP(s->queue.data); SNAP(s->queue.rptr); SNAP(s->queue.wptr); SNAP(s->queue.count);
+    SNAP(s->write_cmd);
+}
+
+void i8042_snapshot(KBDState *s, Snapshot *sn)
+{
+    if (!snap_section(sn, "KBD ", 1))
+        return;
+    SNAP(s->write_cmd); SNAP(s->status); SNAP(s->mode); SNAP(s->pending);
+    PS2KbdState *k = s->kbd;
+    ps2_snapshot(&k->common, sn);
+    SNAP(k->scan_enabled); SNAP(k->translate); SNAP(k->translate_state);
+    SNAP(k->delay); SNAP(k->delay_time); SNAP(k->delay_keycode);
+    PS2MouseState *m = s->mouse;
+    ps2_snapshot(&m->common, sn);
+    SNAP(m->mouse_status); SNAP(m->mouse_resolution); SNAP(m->mouse_sample_rate); SNAP(m->mouse_wrap);
+    SNAP(m->mouse_type); SNAP(m->mouse_detect_state); SNAP(m->mouse_dx); SNAP(m->mouse_dy); SNAP(m->mouse_dz);
+    SNAP(m->mouse_buttons); SNAP(m->mouse_pending); SNAP(m->last_report);
+}
+#endif

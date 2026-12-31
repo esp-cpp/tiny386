@@ -623,3 +623,31 @@ void i440fx_map_interrupts(I440FXState *s, uint8_t *elcr,
         }
     }
 }
+
+#ifdef PC_SNAPSHOT
+#include "snapshot.h"
+void pci_snapshot(I440FXState *s, Snapshot *sn)
+{
+    if (!snap_section(sn, "PCI ", 1))
+        return;
+    SNAP(s->config_reg); SNAP(s->pic_irq_state);
+    for (int i = 0; i < 256; i++) {
+        PCIDevice *d = s->pci_bus->device[i];
+        if (!d)
+            continue;
+        snap_same(sn, i);
+        SNAP(d->config);
+        if (sn->mode == SNAP_LOAD && !sn->error) {
+            /* (the regions where the configuration has them) */
+            for (int k = 0; k < PCI_NUM_REGIONS; k++) {
+                PCIIORegion *r = &d->io_regions[k];
+                if (r->enabled)
+                    r->bar_set(r->opaque, k, 0, false);
+                r->enabled = false;
+            }
+            pci_update_mappings(d);
+        }
+    }
+    snap_same(sn, 256);
+}
+#endif

@@ -68,6 +68,9 @@ struct AdlibState {
 #endif
     void *voice;
     FM_OPL *opl;
+#ifdef PC_SNAPSHOT
+    uint8_t regs[256], reg; /* what was written last, and where to (adlib_snapshot()) */
+#endif
 };
 
 static void adlib_stop_opl_timer (AdlibState *s, size_t n)
@@ -97,6 +100,12 @@ void adlib_write(void *opaque, uint32_t nport, uint32_t val)
 
     adlib_kill_timers (s);
 
+#ifdef PC_SNAPSHOT
+    if (a & 1)
+        s->regs[s->reg] = val;
+    else
+        s->reg = val;
+#endif
     OPLWrite (s->opl, a, val);
 }
 
@@ -200,5 +209,34 @@ AdlibState *adlib_new()
     AdlibState *s = malloc(sizeof(AdlibState));
     memset(s, 0, sizeof(AdlibState));
     return s;
+}
+#endif
+
+#ifdef PC_SNAPSHOT
+#include "snapshot.h"
+void adlib_snapshot(AdlibState *s, Snapshot *sn)
+{
+#ifdef USE_FMOPL
+    if (!snap_section(sn, "OPL2", 1))
+        return;
+    SNAP(s->active); SNAP(s->regs); SNAP(s->reg); SNAP(s->ticking);
+    if (sn->mode != SNAP_LOAD || sn->error)
+        return;
+    /* the registers written again, in an order that works: the modes, the operators, the notes' pitches, the notes
+       (which begin anew), the rhythm; the timers last. (The synthesizer's own state is full of pointers) */
+    static const uint8_t parts[][2] = { { 0x01, 0x01 }, { 0x08, 0x08 }, { 0x20, 0x95 }, { 0xe0, 0xf5 }, { 0xc0, 0xc8 },
+                                        { 0xa0, 0xa8 }, { 0xb0, 0xb8 }, { 0xbd, 0xbd }, { 0x02, 0x04 } };
+    const int ticking[2] = { s->ticking[0], s->ticking[1] };
+    for (int i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
+        for (int r = parts[i][0]; r <= parts[i][1]; r++) {
+            OPLWrite(s->opl, 0, r);
+            OPLWrite(s->opl, 1, s->regs[r]);
+        }
+    OPLWrite(s->opl, 0, s->reg);
+    s->ticking[0] = ticking[0];
+    s->ticking[1] = ticking[1];
+#else
+    snap_section(sn, "OPL-", 1);
+#endif
 }
 #endif

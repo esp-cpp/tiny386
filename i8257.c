@@ -682,3 +682,18 @@ I8257State *i8257_new(
 //    d->dma_bh = qemu_bh_new(i8257_dma_run, d);
     return d;
 }
+
+#ifdef PC_SNAPSHOT
+#include "snapshot.h"
+void i8257_snapshot(I8257State *s, Snapshot *sn)
+{
+    if (!snap_section(sn, "DMA ", 1))
+        return;
+    SNAP(s->status); SNAP(s->command); SNAP(s->mask); SNAP(s->flip_flop);
+    for (int i = 0; i < 4; i++) {
+        I8257Regs *r = &s->regs[i];
+        SNAP(r->now); SNAP(r->base); SNAP(r->mode); SNAP(r->page); SNAP(r->pageh); SNAP(r->dack); SNAP(r->eop);
+    }
+    SNAP(s->dma_bh_scheduled); SNAP(s->running);
+}
+#endif

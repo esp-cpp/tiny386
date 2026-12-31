@@ -10,7 +10,7 @@ CFLAGS="$ARCH -O2 -g -std=gnu11 -w -ffunction-sections -fdata-sections -I$B/stub
 O=$B/obj-$(basename ${OUT:-bench.elf} .elf)
 mkdir -p $O
 objs=()
-for f in pc.c fast/fast.c fpu.c i8042.c i8254.c i8259.c i8257.c ide.c ini.c misc.c pci.c vga.c vgafont.c ne2000.c sb16.c pcspk.c adlib.c fmopl.c; do
+for f in pc.c fast/fast.c fpu.c i8042.c i8254.c i8259.c i8257.c ide.c ini.c misc.c pci.c vga.c vgafont.c ne2000.c sb16.c pcspk.c adlib.c fmopl.c diskundo.c; do
   o=$O/$(echo $f | tr / _).o
   extra=""
   case $f in fmopl.c|ne2000.c|i8042.c) extra="-UBUILD_ESP32";; esac

@@ -1315,3 +1315,20 @@ bool fpu_exec1(FPU *fpu, void *cpu, int op, int group, unsigned int i)
 #include "simd.inc"
 #undef SIMD_fpu_c
 #endif
+
+#ifdef PC_SNAPSHOT
+#include "snapshot.h"
+void fpu_snapshot(FPU *fpu, Snapshot *sn)
+{
+	if (!snap_section(sn, "FPU ", 1))
+		return;
+	SNAP(fpu->cw); SNAP(fpu->sw); SNAP(fpu->top); SNAP(fpu->st);
+	for (int i = 0; i < 8; i++) {
+		SNAP(fpu->rawst[i].mant0); SNAP(fpu->rawst[i].mant1); SNAP(fpu->rawst[i].high);
+	}
+	SNAP(fpu->rawtagr); SNAP(fpu->rawtagw);
+#ifdef I386_ENABLE_SSE
+	SNAP(fpu->mxcsr); SNAP(fpu->xmm);
+#endif
+}
+#endif

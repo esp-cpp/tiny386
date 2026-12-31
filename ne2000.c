@@ -1303,3 +1303,18 @@ NE2000State *isa_ne2000_init(int base, int irq,
 //    qemu_format_nic_info_str(s->vc, s->macaddr);
     return s;
 }
+
+#ifdef PC_SNAPSHOT
+#include "snapshot.h"
+void ne2000_snapshot(NE2000State *s, Snapshot *sn)
+{
+    if (!snap_section(sn, "NE2K", 1))
+        return;
+    uint8_t isr = s->isr;
+    SNAP(s->cmd); SNAP(s->start); SNAP(s->stop); SNAP(s->boundary); SNAP(s->tsr); SNAP(s->tpsr); SNAP(s->tcnt);
+    SNAP(s->rcnt); SNAP(s->rsar); SNAP(s->rsr); SNAP(s->rxcr); SNAP_LOCAL(isr); SNAP(s->dcfg); SNAP(s->imr);
+    SNAP(s->phys); SNAP(s->curpag); SNAP(s->mult); SNAP(s->macaddr); SNAP(s->mem);
+    if (sn->mode == SNAP_LOAD)
+        s->isr = isr;
+}
+#endif

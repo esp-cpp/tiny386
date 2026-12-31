@@ -2768,3 +2768,21 @@ void vga_set_text_ops(VGAState *s, VGATextOps *ops, void *o)
     s->vga_text_ops = ops;
     s->vga_text_obj = o;
 }
+
+#ifdef PC_SNAPSHOT
+#include "snapshot.h"
+void vga_snapshot(VGAState *s, Snapshot *sn)
+{
+    if (!snap_section(sn, "VGA ", 1))
+        return;
+    SNAP(s->cursor_blink_time); SNAP(s->cursor_visible_phase); SNAP(s->retrace_time); SNAP(s->retrace_phase);
+    SNAP(s->sr_index); SNAP(s->sr); SNAP(s->gr_index); SNAP(s->gr); SNAP(s->ar_index); SNAP(s->ar);
+    SNAP(s->ar_flip_flop); SNAP(s->cr_index); SNAP(s->cr); SNAP(s->msr); SNAP(s->dac_mask); SNAP(s->fcr);
+    SNAP(s->st00); SNAP(s->st01); SNAP(s->dac_state); SNAP(s->dac_sub_index); SNAP(s->dac_read_index);
+    SNAP(s->dac_write_index); SNAP(s->dac_8bit); SNAP(s->dac_cache); SNAP(s->palette); SNAP(s->bank_offset);
+    SNAP(s->latch); SNAP(s->vbe_index); SNAP(s->vbe_regs); SNAP(s->vbe_start_addr); SNAP(s->vbe_line_offset);
+    if (sn->mode == SNAP_CHECK)
+        return;
+    s->graphic_mode = 3;   /* (none of vga_refresh()'s: the whole picture is drawn next, both ways) */
+}
+#endif

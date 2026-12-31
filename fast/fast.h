@@ -828,6 +828,20 @@ void cpui386_reset(CPUI386 *cpu)
 	tiny386_reset(cpu);
 }
 
+#ifdef PC_SNAPSHOT
+/* No block made of the RAM so far counts any more: it was read anew (pc_snapshot()). (And after a snapshot was written,
+ * so that both machines go on alike: which code is a block already decides where a step ends, by some instructions) */
+void cpui386_forget_code(CPUI386 *cpu)
+{
+	ftlb_cr0 = -1;
+#ifdef FAST_PD
+	pd_ep++;
+	if (pd_arena)
+		pd_flush();
+#endif
+}
+#endif
+
 void cpui386_reset_pm(CPUI386 *cpu, uint32_t start_addr)
 {
 	ftlb_cr0 = -1;

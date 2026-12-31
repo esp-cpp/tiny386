@@ -51,6 +51,7 @@ int _gettimeofday(struct timeval *tv, void *tz) {
   return 0;
 }
 clock_t _times(struct tms *t) { return 0; }
+int fsync(int fd) { return 0; }
 
 void *bigmalloc(size_t size) { return calloc(1, size); }
 
@@ -103,6 +104,39 @@ static uint32_t ram_hash(size_t size) {
   return size > 0x100000 ? fnv(pc->phys_mem + 0x100000, size - 0x100000, h) : h;
 }
 
+#ifdef PC_SNAPSHOT
+// snap.bin: the idle time, then pc_snapshot()'s. SNAP_AT=<thousands of instructions>: written there, the run goes on
+// (SNAP_STOP=1: ends); SNAP_LOAD=1: a run begins with it. Both must end alike.
+void set_uticks(uint32_t now) { (void)now; }   // (idle_us, and the CPU's count of instructions)
+static FILE *snap_file;
+static int snap_write(void *user, void *data, size_t size) { return fwrite(data, 1, size, snap_file) != size; }
+static int snap_read(void *user, void *data, size_t size) {
+  return data ? fread(data, 1, size, snap_file) != size : fseek(snap_file, size, SEEK_CUR);
+}
+static void snap(int loading) {
+  snap_file = fopen("snap.bin", loading ? "rb" : "wb");
+  if (!snap_file) {
+    printf("bench: no snap.bin\n");
+    exit(2);
+  }
+  Snapshot sn = {.mode = loading ? SNAP_LOAD : SNAP_SAVE, .io = loading ? snap_read : snap_write};
+  snap_bytes(&sn, &idle_us, sizeof(idle_us));
+  int r = pc_snapshot_memory(pc, &sn);
+  if (loading) {   // (looked at first: that must leave the machine as it is)
+    const long at = ftell(snap_file), count = cpui386_get_cycle(pc->cpu);
+    sn.mode = SNAP_CHECK;
+    r |= pc_snapshot(pc, &sn) | (cpui386_get_cycle(pc->cpu) != count);
+    sn.mode = SNAP_LOAD;
+    fseek(snap_file, at, SEEK_SET);
+  }
+  r |= pc_snapshot(pc, &sn);
+  printf("bench: snapshot %s at %ld: %s, %ld bytes\n", loading ? "read" : "written", cpui386_get_cycle(pc->cpu),
+         r ? "FAILED" : "fine", ftell(snap_file));
+  fclose(snap_file);
+  if (r) exit(3);
+}
+#endif
+
 static int drawn;
 static void redraw(void *o, int x, int y, int w, int h) { drawn++; }
 
@@ -137,8 +171,19 @@ int main(void) {
   const long trace_every = getenv_long("TRACE", 0);
   const size_t trace_ram = (size_t)getenv_long("TRACE_RAM", 1 << 20);
   const double t0 = host_seconds();
+#ifdef PC_SNAPSHOT
+  long snap_at = getenv_long("SNAP_AT", 0) * 1000;
+  if (getenv_long("SNAP_LOAD", 0)) snap(1);
+#endif
   while (cpui386_get_cycle(pc->cpu) < target && pc->shutdown_state != 8) {
     const long before = cpui386_get_cycle(pc->cpu);
+#ifdef PC_SNAPSHOT
+    if (snap_at && before >= snap_at) {
+      snap_at = 0;
+      snap(0);
+      if (getenv_long("SNAP_STOP", 0)) return 0;
+    }
+#endif
     pc_step(pc);
     if (cpui386_get_cycle(pc->cpu) == before) {
       idle_us += 50;

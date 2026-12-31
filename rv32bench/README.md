@@ -36,6 +36,13 @@ retrace as DOS games do and prints how often that came in 5 s, in text mode, in 
 filled each time. A VGA's 70 a second are 15E each;
 `-DVGA_RETRACE_BY_CLOCK` gives 15C (69.6 a second: its lines are 32 us, not 31.8).
 
+Snapshots (`-DPC_SNAPSHOT`, snapshot.h): `EXTRA="SNAP_AT=<thousands of instructions>"` writes one into snap.bin and goes on,
+`EXTRA=SNAP_LOAD=1` begins with it; both must end alike. `snaptest.sh <first seed> <count>` does that with random programs, each
+at three places, or with a boot sector (`IMG=`).
+
+`undotest.sh [seed] [count] [rounds]` tests the way back for a disk image (diskundo.c, `-DDISK_UNDO`): random writes, points, ways
+back, with the power gone in the middle of any write; the image must be the one it was at each point.
+
 It prints the RAM's and the frame's hashes at the end (the RAM without 0xa0000-0x100000,
 where tiny386 keeps its own structures), and with -DFAST_JIT the recompiler's counts.
 Timings under QEMU say little about a chip: its fence.i drops QEMU's translations.
