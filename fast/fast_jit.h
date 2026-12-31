@@ -22,6 +22,9 @@
  * s10 s11, EBP ESI EDI in ra a6 a7 (kept over helpers); pending flags src1 src2 dst in a5 a4 a3; t0-t6,
  * a0-a2 scratch. Helpers (C) get a0 = cpu.
  *
+ * JIT_ASYNC: the code is made by another thread, on another CPU (fast_jit_async.h), which the platform provides: it calls
+ * jit_worker() until that is false, waits a little and calls it again; not before or after the CPU's life.
+ *
  * The platform provides the memory: jit_code_alloc(&bytes) (writable and executable at the same address, or
  * NULL: no recompiler; asked for JIT_CODE_SIZE bytes, it may give less and says how many) and
  * jit_code_sync(code, bytes) after writing code there.
@@ -339,6 +342,7 @@ struct jit_ctx {
 	CPUI386 *cpu;
 	struct pd_block *bk;
 	jcode *start;          /* the block's code */
+	uintptr_t moved;       /* the block itself - bk, when that is a copy: its link slots are there */
 	uintptr_t ipd;         /* ipd when compiled (16-bit code's jumps: their targets for it) */
 	bool flat;             /* ES SS DS based at 0 when compiled: their accesses without the base (JIT_FLAT) */
 	int sp16;              /* compiled for a 16-bit stack */
@@ -613,6 +617,7 @@ static void jit_jump(struct jit_ctx *c, int m, struct pd_block *const *lk)
 {
 	struct jit_buf *jb = &c->b;
 	if (m) ADDI(R_S6, R_S6, -m);
+	lk = (struct pd_block *const *) ((uintptr_t) lk + c->moved);
 	jit_la(jb, R_A1, lk);
 	je(jb, rv_jal(R_ZERO, (int) ((uintptr_t) jit_slow[c->bk->code16][c->sp16] - (uintptr_t) jb->p)));
 }
@@ -631,6 +636,7 @@ static void jit_jump_to(struct jit_ctx *c, int m, struct pd_block *const *lk, co
 	const uintptr_t ph = (uintptr_t) c->cpu->phys_mem, pg = ((uintptr_t) c->bk->host - ph) & ~(uintptr_t) 0xfff;
 	const bool near = (((uintptr_t) t - ph) & ~(uintptr_t) 0xfff) == pg && (((uintptr_t) t - ph) & 0xfff) < 0x1000 - 15 - PD_MAXB;
 	if (m) ADDI(R_S6, R_S6, -m);
+	lk = (struct pd_block *const *) ((uintptr_t) lk + c->moved);
 	if (!near || c->nji >= PD_MAX) {
 		jit_li(jb, R_A3, (u32) (uintptr_t) t);
 		jit_la(jb, R_A1, lk);
@@ -2456,6 +2462,7 @@ static bool jit_shared(void)
 	return true;
 }
 
+#ifndef JIT_ASYNC
 /* Room for a block's code at jit_free. The code is a ring: when its end is near, the blocks are written from
  * the start again, the oldest code (JIT_EVICT at a time) taken from its blocks first; they are compiled again
  * when they've run JIT_HOT times more. (All code went at once before: Windows 95 had the hot loops of Golf
@@ -2492,6 +2499,11 @@ static void jit_room(void)
 		jit_clear = to;
 	}
 }
+#endif
+
+#ifdef JIT_ASYNC
+static bool jit_async_start(void);
+#endif
 
 /* the code's memory and shared parts (pd_init, before there are blocks) */
 static void jit_start(void)
@@ -2500,16 +2512,22 @@ static void jit_start(void)
 	jit_code = jit_code_alloc(&jit_code_bytes);
 	if (jit_code_bytes > JIT_CODE_MOST) jit_code_bytes = JIT_CODE_MOST;
 	if (!jit_code || jit_code_bytes < 4 * JIT_BLOCK_MOST || !jit_shared()) jit_failed = true;
+#ifdef JIT_ASYNC
+	else if (!jit_async_start()) jit_failed = true;
+#endif
 	pd_nocode(&pd_nolink_block);
 }
 
-/* compile bk's uops (from the first, as far as known ones go): bk->jit, or bk->jit_done if not worth it */
-static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintptr_t ipd, bool flat)
+/* bk's uops (from the first, as far as known ones go) into code at jit_free, where JIT_BLOCK_MOST bytes are free: its
+ * size, 0 if it isn't worth it. bk may be a copy of the block at. It reads nothing else of the guest: this may run beside
+ * it, on another CPU (JIT_ASYNC) */
+struct jit_out {
+	jcode *start, *head;       /* for its jit[], its jlink[] */
+	unsigned segs, uops;       /* the segments it reads through; the uops in it */
+};
+static size_t jit_translate(CPUI386 *cpu, struct pd_block *bk, const struct pd_block *at, uword sp_mask, uintptr_t ipd,
+			    bool flat, struct jit_out *o)
 {
-	const int sp16 = sp_mask != 0xffffffffu;
-	bk->jit_done |= 1 << sp16;
-	if (jit_failed) return;
-	jit_room();
 	jit_imm_bad = false;
 	/* (c is big with the cold parts' lists; an uop only adds to them, and only between uops does jit_cold_flush
 	 * change them: so the state before an uop is the scalars before the lists, and the lists' lengths) */
@@ -2522,9 +2540,10 @@ static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintpt
 	c.b.end = jit_free + JIT_BLOCK_MOST / sizeof(jcode);
 	c.cpu = cpu;
 	c.bk = bk;
+	c.moved = (uintptr_t) at - (uintptr_t) bk;
 	c.ipd = ipd;
 	c.flat = flat;
-	c.sp16 = sp16;
+	c.sp16 = sp_mask != 0xffffffffu;
 	c.sp_mask = sp_mask;
 	c.ks = KS_NONE;
 	c.cc_op = -1;
@@ -2559,26 +2578,49 @@ static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintpt
 	}
 	/* (one uop is too little for a call to be worth it, unless it's a jump: the code goes on in the next block's.
 	 * A JMP alone, after a JCXZ or in a DLL's import table, else took each turn of a loop out to fast_exec) */
-	if (done < (c.dead ? 1 : 2) || jb->full || jit_imm_bad) return;
+	if (done < (c.dead ? 1 : 2) || jb->full || jit_imm_bad) return 0;
 	if (!c.dead) {
 		c.k = k;
 		jit_flush(&c);
 		jit_exit_k(&c, k);
 	}
 	jit_cold_flush(&c, false);
-	if (jb->full || jit_imm_bad) return;
+	if (jb->full || jit_imm_bad) return 0;
 	jpatch(segs, RV_I(c.segs, R_S9, 7, R_A5, 0x13));     /* (ANDI) */
-	const size_t bytes = (jb->p - jit_free) * sizeof(jcode);
-	jit_code_sync(jit_free, bytes);
-	bk->jit[sp16] = c.start;
-	bk->jlink[sp16] = head;
-	jit_st.blocks++;
-	jit_st.uops += done;
-	jit_st.bytes += bytes;
-	bk->jit_segs |= c.segs;
-	bk->jit_gen = jit_gen;
-	jit_free = jb->p;
+	*o = (struct jit_out) { .start = c.start, .head = head, .segs = c.segs, .uops = done };
+	return (jb->p - jit_free) * sizeof(jcode);
 }
+
+/* bk has code */
+static void jit_install(struct pd_block *bk, int sp16, const struct jit_out *o, size_t bytes)
+{
+	bk->jit[sp16] = o->start;
+	bk->jlink[sp16] = o->head;
+	bk->jit_segs |= o->segs;
+	bk->jit_gen = jit_gen;
+	jit_st.blocks++;
+	jit_st.uops += o->uops;
+	jit_st.bytes += bytes;
+}
+
+#ifndef JIT_ASYNC
+/* compile bk: its code, or bk->jit_done if not worth it */
+static void jit_compile(CPUI386 *cpu, struct pd_block *bk, uword sp_mask, uintptr_t ipd, bool flat)
+{
+	const int sp16 = sp_mask != 0xffffffffu;
+	struct jit_out o;
+	bk->jit_done |= 1 << sp16;
+	if (jit_failed) return;
+	jit_room();
+	const size_t bytes = jit_translate(cpu, bk, bk, sp_mask, ipd, flat, &o);
+	if (!bytes) return;
+	jit_code_sync(jit_free, bytes);
+	jit_install(bk, sp16, &o, bytes);
+	jit_free += bytes / sizeof(jcode);
+}
+#else
+#include "fast_jit_async.h"
+#endif
 
 #ifdef JIT_EXIT_STATS
 unsigned long jit_exit_uop[PD_N], jit_exit_steps, jit_exit_jump, jit_exit_why[9];
@@ -2589,6 +2631,14 @@ const int jit_pd_n = PD_N;
  * result as the code's (k >= 0: on from uop k of r->bk; k < 0: the jump to r->pc by r->lk) */
 static inline int jit_enter(CPUI386 *cpu, struct pd_block *bk, struct jit_run *r)
 {
+#ifdef JIT_ASYNC
+#ifdef JIT_ASYNC_TEST   /* (without another thread: the worker's turn at other moments with each build) */
+	static u32 turn = JIT_ASYNC_TEST;
+	turn = turn * 1664525 + 1013904223;
+	if (turn >> 28 == 0) for (int i = turn >> 20 & 3; i >= 0 && jit_worker(); i--) { }
+#endif
+	jit_look();
+#endif
 	const int sp16 = r->sp_mask0 != 0xffffffffu;
 	/* (the segments' bases change while the code runs only by a load that leaves s9's mask the same: jit_h_seg) */
 	if (cpu->seg[SEG_ES].base | cpu->seg[SEG_SS].base | cpu->seg[SEG_DS].base) r->nullsegs |= JIT_FLAT;
@@ -2601,6 +2651,12 @@ static inline int jit_enter(CPUI386 *cpu, struct pd_block *bk, struct jit_run *r
 	}
 	if (!bk->jit[sp16]) {
 		if ((bk->jit_done >> sp16 & 1) || ++bk->jit_hits < JIT_HOT) return 0;
+#ifdef JIT_ASYNC
+		if (!jit_asks()) {         /* (too many wait: at its next run) */
+			bk->jit_hits--;
+			return 0;
+		}
+#endif
 		if (PD_NURSED(bk))   /* (now it stays when the nursery goes) */
 			r->bk = bk = pd_tenure(bk);
 		jit_compile(cpu, bk, r->sp_mask0, r->ipd, !(r->nullsegs & JIT_FLAT));
