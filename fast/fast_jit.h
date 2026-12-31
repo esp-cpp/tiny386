@@ -69,6 +69,7 @@ static jcode *jit_slow[2][2];   /* the shared jumps (jit_slow_stub), by code16 a
 static struct { jcode *code; u16 op, mask; u8 has; } jit_pfexit[24];
 static jcode *jit_pfcode[25];   /* (their code, from 1: jit_access_fail_stub's) */
 static jcode *jit_access_fail;
+static jcode *jit_fill;         /* the shared call for a page that isn't in the TLB (jit_fill_stub) */
 static int jit_npfexit;
 static jcode *jit_first;        /* the first block's code (after the shared parts) */
 static jcode *jit_clear;        /* the code from jit_free to here is free (jit_room) */
@@ -883,10 +884,13 @@ static int jit_ea(struct jit_ctx *c, const struct pd_uop *u, int d)
 #define JIT_FLAT_SEGS ((1 << SEG_ES) | (1 << SEG_SS) | (1 << SEG_DS))
 
 /* The shared TLB lookup for an access of size bytes (1 2 4; store: wr), from t0's jal (its link): t5 the
- * linear address in; t4 the host address out (PD_PTR). When the handler has to do the access: the exit by t1
+ * linear address in; t4 the host address out (PD_PTR). A page that isn't in the TLB goes there first (jit_fill),
+ * if it can: a block that left its code for that ran its other uops in the handlers, and Windows 95 empties the
+ * TLB with each thread it switches to. When the handler has to do the access: the exit by t1
  * (jit_access_fail_stub's: the uop and the flags pending there), or with t1 < 0 back to t0 with t3 not 0 (else 0).
  * A store's page needs jtag (no blocks' code there), else wtag and a line without code (PD_WROTE): a page
  * without any gets jtag. Takes t2 t3 t4 t5 t6. */
+#define JIT_FILL_WR 64
 static jcode *jit_access_stub(struct jit_buf *jb, bool wr, int size)
 {
 	jcode *const stub = jb->p;
@@ -901,9 +905,18 @@ static jcode *jit_access_stub(struct jit_buf *jb, bool wr, int size)
 	SUB(R_T3, R_T3, R_T6);
 	ADD(R_T4, R_T4, R_T5);
 #define FAIL_IF(f3, a, b) je(jb, rv_b(f3, a, b, (int) ((uintptr_t) jit_access_fail - (uintptr_t) jb->p)))
+	/* (the page into the TLB, and once more; jit_fill leaves by jit_access_fail if it can't) */
+#define FILL() do { \
+		ADDI(R_T3, R_ZERO, size | (wr ? JIT_FILL_WR : 0)); \
+		je(jb, rv_jal(R_T2, (int) ((uintptr_t) jit_fill - (uintptr_t) jb->p))); \
+		je(jb, rv_jal(R_ZERO, (int) ((uintptr_t) stub - (uintptr_t) jb->p))); \
+	} while (0)
+	struct jit_fixes miss = { .n = 0 };
 	if (!wr) {
-		FAIL_IF(BNE, R_T3, R_ZERO);
+		jfix_branch(jb, &miss, BNE, R_T3, R_ZERO);
 		JALR(R_ZERO, R_T0, 0);
+		jfix_bind(jb, &miss);
+		FILL();
 		return stub;
 	}
 	struct jit_fixes f = { .n = 0 }, ok = { .n = 0 }, lines = { .n = 0 };
@@ -913,7 +926,7 @@ static jcode *jit_access_stub(struct jit_buf *jb, bool wr, int size)
 	jfix_bind(jb, &f);
 	LW(R_T3, R_T2, (int) offsetof(struct ftlb_entry, wtag));
 	SUB(R_T3, R_T3, R_T6);
-	FAIL_IF(BNE, R_T3, R_ZERO);
+	jfix_branch(jb, &miss, BNE, R_T3, R_ZERO);
 	SW(R_T1, R_SP, JF_KEEP);
 	LW(R_T1, R_S0, OFF(phys_mem));
 	SUB(R_T1, R_T4, R_T1);                   /* t1: the RAM address */
@@ -936,7 +949,40 @@ static jcode *jit_access_stub(struct jit_buf *jb, bool wr, int size)
 	LW(R_T1, R_SP, JF_KEEP);
 	FAIL_IF(BNE, R_T3, R_ZERO);
 	JALR(R_ZERO, R_T0, 0);
+	jfix_bind(jb, &miss);
+	FILL();
+#undef FILL
 #undef FAIL_IF
+	return stub;
+}
+
+/* The page of an access of what bytes (JIT_FILL_WR: a store) at linear address lin into the TLB: false: the handler has to
+ * do it (not RAM, across two pages, or a fault). It changes nothing else that the code has in registers: the
+ * accessed and dirty bits it sets are in the guest's page tables */
+static bool jit_h_fill(CPUI386 *cpu, uword lin, int what)
+{
+	return ftlb_miss(cpu, lin, what & ~JIT_FILL_WR, what & JIT_FILL_WR) != NULL;
+}
+
+/* jit_h_fill() for an access stub, from its jal t2 (its link; t3 what): all registers that C may change and the code may
+ * have something in kept over it. Back to t2 if the page is there now, else on to jit_access_fail */
+static jcode *jit_fill_stub(struct jit_buf *jb)
+{
+	static const u8 keep[] = { R_RA, R_A0, R_A1, R_A2, R_A3, R_A4, R_A5, R_A6, R_A7, R_T0, R_T1, R_T2, R_T3, R_T5 };
+	enum { N = sizeof(keep) };
+	jcode *const stub = jb->p;
+	ADDI(R_SP, R_SP, -64);
+	for (int i = 0; i < N; i++) SW(keep[i], R_SP, 4 * i);
+	MV(R_A0, R_S0);
+	MV(R_A1, R_T5);
+	MV(R_A2, R_T3);
+	jit_li(jb, R_T0, (u32) (uintptr_t) jit_h_fill);
+	JALR(R_RA, R_T0, 0);
+	MV(R_T4, R_A0);
+	for (int i = 0; i < N; i++) LW(keep[i], R_SP, 4 * i);
+	ADDI(R_SP, R_SP, 64);
+	je(jb, rv_b(BEQ, R_T4, R_ZERO, (int) ((uintptr_t) jit_access_fail - (uintptr_t) jb->p)));
+	JALR(R_ZERO, R_T2, 0);
 	return stub;
 }
 
@@ -2399,6 +2445,7 @@ static bool jit_shared(void)
 		for (int s16 = 0; s16 < 2; s16++) jit_slow[k16][s16] = jit_slow_stub(jb, k16, s16);
 	for (int s16 = 0; s16 < 2; s16++) jit_linkfail[s16] = jit_linkfail_stub(jb, s16);
 	jit_access_fail = jit_access_fail_stub(jb);
+	jit_fill = jit_fill_stub(jb);
 	for (int w = 0; w < 2; w++)
 		for (int z = 0; z < 4; z++) jit_access[w][z] = jit_access_stub(jb, w, 1 << z);
 	jit_pf_exits(jb);
