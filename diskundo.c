@@ -239,10 +239,8 @@ DiskUndo *du_open(const char *image, uint32_t random, uint64_t most)
 	du->h.unsure = 0;
 	du->h.size = st.st_size;
 	du->h.mtime = st.st_mtime;
-	if (du->h.going_back && du_go_back(du, du->h.going_back - 1)) {
-		du_free(du);
-		return NULL;
-	}
+	if (du->h.going_back && du_go_back(du, du->h.going_back - 1))
+		return du;   /* (du_half_way()) */
 	du->h.open = 1;
 	if (du_put_header(du)) {
 		du_free(du);
@@ -252,6 +250,8 @@ DiskUndo *du_open(const char *image, uint32_t random, uint64_t most)
 }
 
 int du_was_closed(const DiskUndo *du) { return du->was_closed; }
+
+int du_half_way(const DiskUndo *du) { return du->h.going_back != 0; }
 
 uint32_t du_point(const DiskUndo *du, int point) { return du->broken ? 0 : du->h.points[point].id; }
 
@@ -406,10 +406,16 @@ void du_synced(DiskUndo *du)
 	du_put_header(du);
 }
 
-void du_close(DiskUndo *du)
+static void du_end(DiskUndo *du, int is_open)
 {
-	du->h.open = 0;
-	du_put_header(du);
+	if (!du->h.going_back) {
+		du->h.open = is_open;
+		du_put_header(du);
+	}
 	du_free(du);
 }
+
+void du_close(DiskUndo *du) { du_end(du, 0); }
+
+void du_leave(DiskUndo *du) { du_end(du, !du->was_closed); }
 #endif

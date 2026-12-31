@@ -29,8 +29,11 @@ int du_was_closed(const DiskUndo *du);
 /* The point's id (0: there's no such point), the pieces that go back for it */
 uint32_t du_point(const DiskUndo *du, int point);
 uint32_t du_pieces(const DiskUndo *du, int point);
-/* The image as it was at the point (nobody else may have it open for writing): 0, else -1. Later points are gone */
+/* The image as it was at the point (nobody else may write to it): 0. Later points are gone then. -1: it can't, all is
+ * as it was; but if du_half_way(), it was begun and is to be tried again (the next du_open() does): no machine may run
+ * from the image */
 int du_go_back(DiskUndo *du, int point);
+int du_half_way(const DiskUndo *du);
 
 /* The session's reads of the image; then du_before_write() before each write to it (0; the write may go on in any case:
  * if the file can't be written, there's no way back any more) */
@@ -48,5 +51,7 @@ void du_syncing(DiskUndo *du);
 void du_synced(DiskUndo *du);
 /* The session's end, with the image synced */
 void du_close(DiskUndo *du);
+/* there was none after all: du_was_closed() is the same next time */
+void du_leave(DiskUndo *du);
 
 #endif
