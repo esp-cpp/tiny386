@@ -61,6 +61,33 @@ static int is_point(const uint8_t *at, int point, uint32_t id) {
   return 0;
 }
 
+// the pieces that go back for a point, for certain: those that aren't what they were there
+#define PIECES ((BYTES + 32767) / 32768)
+static uint8_t goes_back[PIECES];
+static uint8_t *before, *target;   // the image then, and at the point (if that's known for certain)
+static int target_known;
+static int other(const uint8_t *a, const uint8_t *b, int p) { return memcmp(a + p * 32768, b + p * 32768, p == PIECES - 1 ? BYTES - p * 32768 : 32768); }
+static void will_go_back(int point, uint32_t id) {
+  const uint8_t *was = point == DU_SHUTDOWN && !shut[1].there ? shut[0].was : NULL;
+  for (int i = 0; i < KEPT && point != DU_SHUTDOWN; i++)
+    if (kept[i].id == id) was = kept[i].was;
+  target_known = was != NULL;
+  memcpy(before, now, BYTES);
+  if (was) memcpy(target, was, BYTES);
+  for (int p = 0; p < PIECES; p++) goes_back[p] = was && other(now, was, p);
+}
+// can it be told that this image isn't the one that was on its way back? By two pieces with a record that have neither what they
+// had nor what they get, or by one of the first 1 MB without a record. (Any file that was written changes the file allocation
+// table there. An image that differs less is taken for the old one.)
+static int can_be_told(const uint8_t *image) {
+  int n = 0;
+  for (int p = 0; p < PIECES; p++) {
+    if (goes_back[p]) n += other(image, before, p) && other(image, target, p);
+    else if (p < 32 && other(image, before, p)) return 1;
+  }
+  return target_known && (n >= 2 || !memcmp(image, before, BYTES) || !memcmp(image, target, BYTES));
+}
+
 static DiskUndo *volatile du;
 static int image_fd;
 static int reader(void *user, uint64_t sector, uint8_t *buf, int n) {
@@ -79,6 +106,8 @@ static void change(uint32_t s) {                  // (by others: a sector, no re
 int main(void) {
   now = malloc(BYTES);
   disk = malloc(BYTES);
+  before = malloc(BYTES);
+  target = malloc(BYTES);
   for (int i = 0; i < KEPT; i++) kept[i].was = malloc(BYTES);
   for (int i = 0; i < KEPT; i++) shut[i].was = malloc(BYTES);
   FILE *c = fopen("undotest.cfg", "r");
@@ -90,14 +119,16 @@ int main(void) {
   fwrite(now, 1, BYTES, f);
   fclose(f);
   remove("undo.img.old");
-  static unsigned long backs[3], restored, damages, anew, full, finished, foreign, sessions, torn, unkept, refused, fits;
-  static volatile uint32_t points[DU_POINTS] = {0, 0, 1};
+  static unsigned long backs[3], restored, damages, anew, full, finished, foreign, sessions, torn, unkept, refused, fits, halves, asked;
+  static volatile uint32_t points[DU_POINTS];
   static volatile int sure = 1;            // the points are those, for certain: no power cut and no error since they were seen
   static volatile int back_to = -1;        // a way back begun, and its point's id
   static volatile uint32_t back_id;
   static volatile int ended = 1;           // how the last session did: 1 closed, 0 cut off, -1 either
   static volatile int bad = 0;             // the file has been damaged since it began
   static volatile int others = 0;          // the image was changed by others: no point may be left
+  static volatile int put_back = 0;        // a backup is in the image's place, in the middle of a way back
+  static volatile int half_changed = 0;    // or others changed it there: half of an image
   shut_now();
   for (volatile long round = 0; round < rounds; round++) {
     if (setjmp(power)) {   // the power is back
@@ -123,17 +154,38 @@ int main(void) {
       bad = 1;
       damages++;
     }
-    // a way back was cut off, and somebody puts a backup of the image in its place, with any time
-    if (back_to >= 0 && rnd(3) == 0) {
+    // a way back was cut off, and somebody puts a backup of the image in its place, with any time; or changes the image, which is
+    // half of each then
+    if (back_to >= 0 && rnd(6) == 0) {
+      whole(disk);
+      if (!is_point(disk, back_to, back_id) && memcmp(disk, now, BYTES)) {
+        int pieces[4], n = 0;   // (some of those that are to be put back)
+        for (int p = rnd(PIECES), k = 0; k < PIECES && n < 4; k++, p = (p + 1) % PIECES)
+          if (goes_back[p]) pieces[n++] = p;
+        if (n >= 2) {   // (one alone is taken for the one that was being written, and put back)
+          for (int i = 0; i < n; i++) disk[pieces[i] * 32768 + rnd(4096)] ^= 1 + rnd(255);
+          memcpy(now, disk, BYTES);
+          f = fopen(kImage, "wb");
+          fwrite(disk, 1, BYTES, f);
+          fclose(f);
+          clock_now += 60;
+          image_time = clock_now & ~1;
+          sure = 0;
+          half_changed = 1;
+          halves++;
+        }
+      }
+    } else if (back_to >= 0 && !half_changed && rnd(3) == 0) {
       const int k = rnd(KEPT);
       const uint8_t *was = rnd(2) && shut[k].there ? shut[k].was : kept[k].id ? kept[k].was : NULL;
-      if (was) {
+      if (was && target_known && can_be_told(was)) {
         memcpy(now, was, BYTES);
         f = fopen(kImage, "wb");
         fwrite(now, 1, BYTES, f);
         fclose(f);
         if (rnd(3)) image_time = (rnd(2) ? clock_now : clock_now - 5000) & ~1;
         sure = 0;
+        put_back = 1;
         restored++;
       }
     }
@@ -166,8 +218,29 @@ int main(void) {
     const int last = ended;
     if (last == 1) ended = -1;
     const uint64_t most = rnd(8) ? 1u << 30 : 6u << 20;
-    du = du_open(kImage, rnd(0), most);
-    must(du != NULL || fails != failed, "du_open");
+    const uint32_t found = rnd(0);
+    du = du_open(kImage, found, most);
+    must(du != NULL || fails != failed || put_back || half_changed, "du_open");
+    must(du == NULL || !half_changed, "half of an image, changed by others, taken for a whole one");
+    if (!du && fails == failed) {   // (it says so, and nothing is lost: until somebody deletes its file)
+      whole(disk);
+      must(!memcmp(disk, now, BYTES), "an image that was refused");
+      cut = fail = -1;
+      must(du_forget(kImage) == 1, "du_forget in a way back");
+      if (half_changed) {   // (then a backup in its place)
+        memcpy(now, shut[0].was, BYTES);
+        f = fopen(kImage, "wb");
+        fwrite(now, 1, BYTES, f);
+        fclose(f);
+      }
+      remove("undo.img.old");
+      put_back = half_changed = 0;
+      back_to = -1;
+      others = 1;
+      ended = -1;
+      asked++;
+      continue;
+    }
     if (!du) {   // (an error: then this session has no record, or isn't)
       sure = 0;
       ended = -1;
@@ -188,15 +261,17 @@ int main(void) {
         finished++;
       }
       back_to = -1;
+      put_back = 0;
     }
     must(!memcmp(disk, now, BYTES), "the image at a session's begin");
     if (others) {
-      must(!du_point(du, DU_NEWEST) && !du_point(du, DU_OLDER) && du_point(du, DU_SHUTDOWN) == 1 && !du_pieces(du, DU_SHUTDOWN), "points of an image that others changed");
+      must(!du_point(du, DU_NEWEST) && !du_point(du, DU_OLDER) && du_point(du, DU_SHUTDOWN) && du_point(du, DU_SHUTDOWN) != points[DU_SHUTDOWN] && !du_pieces(du, DU_SHUTDOWN), "points of an image that others changed");
       shut_now();
       only_this_shutdown();
       others = 0;
       sure = 0;
     } else if (sure && fails == failed) {
+      if (!round) points[DU_SHUTDOWN] = found | 1;
       for (int i = 0; i < DU_POINTS; i++) must(du_point(du, i) == points[i], "the points");
       must(last < 0 || du_was_closed(du) == last, "how the last session ended");
     }
@@ -219,6 +294,7 @@ int main(void) {
       if (du_point(du, p)) {
         back_id = du_point(du, p);
         back_to = p;
+        will_go_back(p, back_id);
         if (du_go_back(du, p)) {
           must(fails != failed || bad, "du_go_back");
           if (du_half_way(du)) {   // (the next session finishes it)
@@ -273,8 +349,10 @@ int main(void) {
     const int end = rnd(5);
     if (end == 0) {
       shut_now();   // (from here on it may be that one)
-      du_shut_down(du);
+      const uint32_t id = rnd(0) | 1;
+      du_shut_down(du, id);
       if (du_point(du, DU_SHUTDOWN)) {
+        must(du_point(du, DU_SHUTDOWN) == id, "a shutdown's id");
         only_this_shutdown();
         bad = 0;
       }
@@ -295,7 +373,7 @@ int main(void) {
   }
   printf("undotest: seed %ld fine: %lu sessions, %lu writes, %lu power cuts (%lu in a write to the image), %lu errors of the card "
          "(%lu writes refused); %lu times others' changes, %lu without a record; back to the newest %lu, the older %lu, the "
-         "shutdown %lu, %lu begun and finished later; %lu writes without a way back; %lu points compared, %lu times begun anew, %lu bytes gone bad, %lu backups put in place\n",
-         seed, sessions, writes, cuts, torn, fails, refused, foreign, unkept, backs[0], backs[1], backs[2], finished, full, fits, anew, damages, restored);
+         "shutdown %lu, %lu begun and finished later; %lu writes without a way back; %lu points compared, %lu times begun anew, %lu bytes gone bad, %lu backups put in place, %lu half ones changed, %lu refused until the file was deleted\n",
+         seed, sessions, writes, cuts, torn, fails, refused, foreign, unkept, backs[0], backs[1], backs[2], finished, full, fits, anew, damages, restored, halves, asked);
   return 0;
 }

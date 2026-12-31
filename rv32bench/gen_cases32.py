@@ -7,6 +7,7 @@ Each stores its result and halts; run.sh's EXTRA=DUMP=<address> prints it:
   sti    STI last in its block, then HLT, one-shot interrupts (a lost one hangs): DUMP=2228224  0000600d
   jumps  jumps alone in their blocks (after a JECXZ, chained, through a table, a RET): DUMP=2228224  0000ac00 00001388
   rom    stores of all kinds to the VGA BIOS with paging on, which go nowhere (across its ends: the bytes outside): DUMP=2228224  00000000 44bb6655
+  overlay other code over a function's and back, its first instruction as long as before: DUMP=2228224  00004330 00001770
 """
 import struct, sys
 BASE, RES = 0x100000, 0x220000
@@ -153,6 +154,21 @@ elif test == 'sti':        # one-shot PIT interrupts: STI last in its block, HLT
     e(b'\x80\x3d' + I(FLAG) + b'\x00'); jcc(5, woke)
     assert pos == BASE + 0x2ff0
     e(b'\xfb\xf4'); jmp(woke)
+elif test == 'overlay':    # 100 turns: EDX += 4 * 10 + 12 * 11, EBX += 12 * 5
+    F = BASE + 0x1000
+    mov(EDX, 0); mov(EBX, 0); mov(EBP, 100)
+    over = pos; e(b'\xe9' + I(0))
+    four = pos; mov(ESI, 4); again = pos; call(F); e(b'\x4e'); jcc(5, again); e(b'\xc3')
+    here = pos; at(F)
+    e(b'\xb8' + I(10) + b'\xb9' + I(1) + b'\x01\xc2\xc3')       # mov eax, 10; mov ecx, 1; add edx, eax; ret
+    at(over); jmp(here); at(here)
+    turn = pos
+    call(four)
+    st(F + 1, 11); st(F + 5, 0x43434343); e(b'\xc6\x05' + I(F + 9) + b'\x43')    # mov eax, 11; five inc ebx; ...
+    call(four); call(four); call(four)
+    st(F + 1, 10); st(F + 5, 0x000001b9); e(b'\xc6\x05' + I(F + 9) + b'\x00')
+    e(b'\x4d'); jcc(5, turn)
+    done([EDX, EBX])
 else:
     sys.exit(f'no case {test}')
 open(out, 'wb').write(img)

@@ -14,7 +14,9 @@
  * when the file can't be written: its points are gone then, for certain, before the image is written, or it isn't.
  *
  * An image that was changed by others (its size, its time, or its first 1 MB, with the file allocation table) has no
- * way back: its file begins anew. */
+ * way back: its file begins anew. But not in the middle of a way back: the image may be half of each then, and the file
+ * has the rest. There's no DiskUndo for it until the file is deleted. (Such an image is known by two pieces that have neither
+ * what they had nor what they get, or by its first 1 MB: an older copy that differs in less is taken for the same.) */
 typedef struct DiskUndo DiskUndo;
 
 enum { DU_NEWEST, DU_OLDER, DU_SHUTDOWN, DU_POINTS };
@@ -23,7 +25,8 @@ enum { DU_NEWEST, DU_OLDER, DU_SHUTDOWN, DU_POINTS };
 typedef int DiskUndoRead(void *user, uint64_t sector, uint8_t *buf, int n);
 
 /* The image's file, made if there's none. NULL: no memory, no such image, or no place for the file: du_forget() then.
- * random: any number that is another one each time. most: bytes the file may have: with more, there's no way back until
+ * random: any number that is another one each time (the same for all disks of a machine; a file that begins anew has the
+ * image as it was found as its DU_SHUTDOWN, with the id random | 1). most: bytes the file may have: with more, there's no way back until
  * the next point; with more than half of them at a snapshot, it begins anew, and only that point stays */
 DiskUndo *du_open(const char *image, uint32_t random, uint64_t most);
 /* Before a session that keeps nothing: the image's file, if it has one, is worth nothing any more. 0; -1: it can't be
@@ -34,6 +37,8 @@ int du_was_closed(const DiskUndo *du);
 /* The point's id (0: there's no such point), the pieces that go back for it */
 uint32_t du_point(const DiskUndo *du, int point);
 uint32_t du_pieces(const DiskUndo *du, int point);
+/* Is the point there, and all its pieces (each one is read)? */
+int du_can_go_back(DiskUndo *du, int point);
 /* The image as it was at the point (nobody else may write to it): 0. Later points are gone then. -1: it can't, all is
  * as it was; but if du_half_way(), it was begun and is to be tried again (the next du_open() does): no machine may run
  * from the image */
@@ -57,9 +62,9 @@ int du_before_write(DiskUndo *du, uint64_t sector, int n);
 /* Before the image is synced or closed after writes, and after: its time changes, by us */
 void du_syncing(DiskUndo *du);
 void du_synced(DiskUndo *du);
-/* The points, with the image synced: Windows was shut down (the others go); a session's end with this id (the newest one
+/* The points, with the image synced: Windows was shut down (the others go), a session's end (the newest one
  * becomes the older one). du_point() says if it is there: not if the card failed */
-void du_shut_down(DiskUndo *du);
+void du_shut_down(DiskUndo *du, uint32_t id);
 void du_snapshot(DiskUndo *du, uint32_t id, uint32_t tag);
 /* The session's end, with the image synced */
 void du_close(DiskUndo *du);
