@@ -281,8 +281,9 @@ static int du_table(DiskUndo *du, uint32_t at)
 	return bad ? -1 : 0;
 }
 
-/* A way back was begun, and cut off: is the image the one it was begun with? 0: it is (changed: its first pieces that have
- * records); 1: it isn't; -1: that can't be told */
+/* A way back was begun, and cut off: is the image still the one it was begun with? 0: it is (changed: its first pieces that
+ * have records); -1: it isn't, or that can't be told. (It may be another one, or this one, changed by others: then it is half
+ * of each, and only the file has the rest) */
 static int du_half_ours(DiskUndo *du, uint32_t *changed)
 {
 	const uint32_t at = du->h.points[du->h.going_back - 1].at;
@@ -320,7 +321,7 @@ static int du_half_ours(DiskUndo *du, uint32_t *changed)
 		close(fd);
 	free(sums);
 	/* (the one that was being written may be a part of each) */
-	return bad ? -1 : others > 1;
+	return bad || others > 1 ? -1 : 0;
 }
 
 /* the image as it is now, synced: its time, its first pieces */
@@ -433,7 +434,7 @@ DiskUndo *du_open(const char *image, uint32_t random, uint64_t most)
 	} else {
 		du_empty(du);
 		du->was_closed = 1;
-		du->h.points[DU_SHUTDOWN].id = 1;   /* (as it was found) */
+		du->h.points[DU_SHUTDOWN].id = random | 1;   /* (as it was found) */
 		memset(du->h.notes, 0, sizeof(du->h.notes));
 		du_image_now(du);
 	}
@@ -512,16 +513,25 @@ int du_set_note(DiskUndo *du, uint32_t note, int on)
 	return -1;
 }
 
-int du_go_back(DiskUndo *du, int point)
+int du_can_go_back(DiskUndo *du, int point)
 {
 	const DuPoint to = du->h.points[point];
 	if (du->broken || !to.id || to.at > du->h.count)
-		return -1;
+		return 0;
 	DuRecord r;
-	/* all of them must be there, before anything is written */
 	for (uint32_t i = to.at; i < du->h.count; i++)
 		if (du_get_record(du, i, &r) <= 0)
-			return -1;
+			return 0;
+	return 1;
+}
+
+int du_go_back(DiskUndo *du, int point)
+{
+	const DuPoint to = du->h.points[point];
+	DuRecord r;
+	/* all pieces must be there, before anything is written */
+	if (!du_can_go_back(du, point))
+		return -1;
 	if (to.at < du->h.count) {
 		const int again = du->h.going_back != 0;   /* (du_open()'s: the sums are there) */
 		int fd = open(du->image, O_RDWR);
@@ -629,10 +639,10 @@ int du_before_write(DiskUndo *du, uint64_t sector, int n)
 	return 0;
 }
 
-void du_shut_down(DiskUndo *du)
+void du_shut_down(DiskUndo *du, uint32_t id)
 {
 	du_empty(du);
-	du->h.points[DU_SHUTDOWN].id = 1;
+	du->h.points[DU_SHUTDOWN].id = id;
 	du->broken = 0;
 	du_put_header(du);
 }
