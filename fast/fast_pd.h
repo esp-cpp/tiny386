@@ -95,6 +95,11 @@ static struct pd_block pd_nolink_block;
 #define PD_NOLINK (&pd_nolink_block)
 static void *jit_linkfail[2];
 static void jit_start(void);
+#ifdef JIT_ASYNC
+static void jit_forget(const void *lo, const void *hi, bool changed);
+#else
+#define jit_forget(lo, hi, changed) do { } while (0)
+#endif
 static inline void pd_nocode(struct pd_block *bk)
 {
 	for (int i = 0; i < 2; i++) {
@@ -203,6 +208,7 @@ static void pd_flush(void)
 {
 #ifdef FAST_JIT
 	jit_gen++;   /* (the blocks' code goes with them) */
+	jit_forget(NULL, (const void *) UINTPTR_MAX, false);
 #endif
 	memset(pd_hash, 0, sizeof(*pd_hash) * PD_HASH);
 	memset(pd_codeln, 0, (pd_ram >> 12) * sizeof(*pd_codeln));
@@ -1119,6 +1125,9 @@ static void pd_link_drop(struct pd_block *bk, const u8 *lo, const u8 *hi)
 }
 static void pd_rebuild(const u8 *lo, const u8 *hi, bool nursery)
 {
+#ifdef FAST_JIT
+	if (nursery) jit_forget(lo, hi, false);   /* (tenured ones: the nursery's have no code) */
+#endif
 	memset(pd_hash, 0, sizeof(*pd_hash) * PD_HASH);
 	memset(pd_codeln, 0, (pd_ram >> 12) * sizeof(*pd_codeln));
 	memset(pd_lnblk, 0, (pd_ram >> 7) * sizeof(*pd_lnblk));
@@ -1217,6 +1226,9 @@ static bool pd_redo(CPUI386 *cpu, struct pd_block *bk, const u8 *lim)
 	if (size - sizeof(struct pd_block) > bk->cap) return false;
 	struct pd_block *next = bk->hnext, *ln = bk->lnext;
 	const u16 cap = bk->cap;
+#ifdef FAST_JIT
+	jit_forget(bk, bk + 1, true);
+#endif
 	memcpy(bk, &t.b, size);
 	bk->hnext = next;
 	bk->lnext = ln;
@@ -1319,6 +1331,7 @@ static bool pd_patch(CPUI386 *cpu, struct pd_block *bk)
 #ifdef FAST_JIT
 	pd_nocode(bk);   /* (other uops now) */
 	bk->jit_gen = 0;
+	jit_forget(bk, bk + 1, true);
 #endif
 	return true;
 }

@@ -17,6 +17,10 @@ recompiler and compares RAM, frame and registers (`BIOS=` the folder with bios.b
 linuxstart.bin from tiny386's release). `-DJIT_EXIT_STATS` counts why the compiled code returned, and
 `JITDUMP=1` (in EXTRA) writes it to jit.bin (`riscv32-esp-elf-objdump -b binary -m riscv:rv32 -D jit.bin`).
 
+The recompiler beside the CPU (`-DJIT_ASYNC`, fast_jit_async.h) has no other thread here: `-DJIT_ASYNC_TEST=<seed>` gives it
+its turn at random moments instead. With `-DJIT_EVICT=32768 -DJIT_CODE_SIZE=180224 -DJIT_HOT=2` its memory for code goes round
+all the time (Windows 95's start: 2,100 times). What two CPUs may do to each other only a board shows.
+
 `gen_cases32.py <case>` writes single cases the random programs don't make (page ends, STI before HLT, a REP's
 element across into something else than RAM), each with the result expected.
 
