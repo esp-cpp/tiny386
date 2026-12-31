@@ -1290,12 +1290,16 @@ static noinline void pd_wrote(uword a, int n, struct pd_block *cur, const struct
 }
 
 /* Only uops wrote bk's code, at [dlo, dhi): decode those instructions again in place.
- * False if they no longer fit (other length, now a jump): compare the block in full. */
+ * False if they no longer fit (other length, now a jump): compare the block in full. Then none of its uops may have
+ * changed: it stays, with the copy of the code it was made of, and runs again when that code comes back. (One of the
+ * new code's was left in it: Windows 95, which loads code over other code, ran a few wrong instructions that way) */
 static bool pd_patch(CPUI386 *cpu, struct pd_block *bk)
 {
+	static struct { struct pd_uop u; int k; } is[PD_MAX];
+	int n = 0;
 	if (bk->u[0].op == PD_known) return false;   /* (maybe not known any more) */
 	for (int k = 0; k < bk->n - 1; k++) {
-		struct pd_uop *u = &bk->u[k];
+		const struct pd_uop *u = &bk->u[k];
 		const uword s = u->ip, e = bk->u[k + 1].ip;
 		if (e <= bk->dlo || s >= bk->dhi) continue;
 		if (u->op == PD_classic || u->op == PD_leave || u->op == PD_end) return false;
@@ -1306,8 +1310,10 @@ static bool pd_patch(CPUI386 *cpu, struct pd_block *bk)
 		if (!q || (uword) (q - bk->host) != e || (stop && k < bk->n - 2)) return false;
 		t.op = hi;
 		t.ip = s;
-		*u = t;
+		is[n].u = t;
+		is[n++].k = k;
 	}
+	while (n--) bk->u[is[n].k] = is[n].u;
 	memcpy((u8 *) PD_CODE(bk) + bk->dlo, bk->host + bk->dlo, bk->dhi - bk->dlo);
 	bk->dhi = 0;
 #ifdef FAST_JIT
