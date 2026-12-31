@@ -17,103 +17,7 @@
 #define BYTES (SECTORS * 512)
 static const char *const kImage = "undo.img";
 
-static uint32_t rnd_state = 1;
-static uint32_t rnd(uint32_t n) {
-  rnd_state ^= rnd_state << 13;
-  rnd_state ^= rnd_state >> 17;
-  rnd_state ^= rnd_state << 5;
-  return n ? rnd_state % n : rnd_state;
-}
-
-// ---- the files. The power goes after `cut` more writes and syncs (-1: it stays); the image's time changes when it's synced or
-// closed; and the file of old pieces can fail: after `fail` more of its writes and syncs, one handle for good (as FatFs does it)
-// or, with fail_all, every one until the next session
-static jmp_buf power;
-static long cut = -1, fail = -1;
-static int fail_all, failing;
-static int fds[16], fd_dirty[16], fd_image[16], fd_dead[16];
-static long image_time = 1600000000, clock_now = 1600000000;   // (FAT's times: 2 s)
-time_t t_time(time_t *t) { return clock_now; }
-static unsigned long writes, cuts, fails;
-static void lights_out(void) {
-  for (int i = 0; i < 16; i++)
-    if (fds[i]) { close(fds[i] - 1); fds[i] = 0; }
-  cut = -1;
-  cuts++;
-  longjmp(power, 1);
-}
-int t_open(const char *path, int flags, ...) {
-  const int fd = open(path, flags, 0666);
-  if (fd < 0) return fd;
-  for (int i = 0; i < 16; i++)
-    if (!fds[i]) {
-      fds[i] = fd + 1;
-      fd_dirty[i] = fd_dead[i] = 0;
-      fd_image[i] = !strcmp(path, kImage);
-      return fd;
-    }
-  printf("undotest: files left open\n");
-  exit(1);
-}
-static int slot(int fd) {
-  for (int i = 0; i < 16; i++)
-    if (fds[i] == fd + 1) return i;
-  printf("undotest: no such file\n");
-  exit(1);
-}
-static int fails_now(int i) {
-  if (fd_image[i]) return 0;
-  if (fail >= 0 && fail-- == 0) {
-    fd_dead[i] = 1;
-    failing = fail_all;
-    fails++;
-  }
-  return fd_dead[i] || failing;
-}
-ssize_t t_write(int fd, const void *buf, size_t size) {
-  const int i = slot(fd);
-  writes++;
-  if (rnd(20) == 0) clock_now++;
-  if (cut >= 0 && cut-- == 0) {
-    const size_t part = rnd(size / 512 + 1) * 512;
-    if (part && !fd_dead[i]) write(fd, buf, part);
-    lights_out();
-  }
-  if (fails_now(i)) {
-    const size_t part = rnd(size / 512 + 1) * 512;   // (some of it may be there)
-    if (part && !fd_dead[i]) write(fd, buf, part);
-    return -1;
-  }
-  fd_dirty[i] = 1;
-  return write(fd, buf, size);
-}
-int t_fsync(int fd) {
-  const int i = slot(fd);
-  if (cut >= 0 && cut-- == 0) {
-    if (rnd(2) && fd_dirty[i] && fd_image[i]) image_time = clock_now & ~1;   // (just done)
-    lights_out();
-  }
-  if (fails_now(i)) return -1;
-  if (fd_dirty[i] && fd_image[i]) image_time = clock_now & ~1;
-  fd_dirty[i] = 0;
-  return 0;
-}
-int t_close(int fd) {
-  const int i = slot(fd);
-  if (fd_dirty[i] && fd_image[i]) t_fsync(fd);
-  fds[i] = 0;
-  return close(fd);
-}
-int t_stat(const char *path, struct stat *st) {
-  FILE *f = fopen(path, "rb");
-  if (!f) return -1;
-  memset(st, 0, sizeof *st);
-  fseek(f, 0, SEEK_END);
-  st->st_size = ftell(f);
-  st->st_mtime = image_time;
-  fclose(f);
-  return 0;
-}
+#include "testfiles.h"
 
 // ---- what must be: the image, and what it was at each point there may be
 static uint8_t *now, *disk;
@@ -186,12 +90,13 @@ int main(void) {
   fwrite(now, 1, BYTES, f);
   fclose(f);
   remove("undo.img.old");
-  static unsigned long backs[3], anew, full, finished, foreign, sessions, torn, unkept, refused, fits;
+  static unsigned long backs[3], damages, anew, full, finished, foreign, sessions, torn, unkept, refused, fits;
   static volatile uint32_t points[DU_POINTS] = {0, 0, 1};
   static volatile int sure = 1;            // the points are those, for certain: no power cut and no error since they were seen
   static volatile int back_to = -1;        // a way back begun, and its point's id
   static volatile uint32_t back_id;
   static volatile int ended = 1;           // how the last session did: 1 closed, 0 cut off, -1 either
+  static volatile int bad = 0;             // the file has been damaged since it began
   static volatile int others = 0;          // the image was changed by others: no point may be left
   shut_now();
   for (volatile long round = 0; round < rounds; round++) {
@@ -208,9 +113,16 @@ int main(void) {
     }
     cut = rnd(3) == 0 ? -1 : (long)rnd(rnd(4) ? 90 : 12);
     fail = rnd(5) ? -1 : (long)rnd(rnd(3) ? 60 : 8);
-    fail_all = rnd(2);
+    fail_more = rnd(3) ? (long)rnd(6) : 1000000;
     failing = 0;
     const unsigned long failed = fails;
+    // now and then a byte of the old pieces' file goes bad
+    if (back_to < 0 && rnd(15) == 0) {
+      damage("undo.img.old", rnd(3) ? 32768 : 0, rnd(2) ? 32768 + 33280 * 20 : 1 << 30);
+      sure = 0;
+      bad = 1;
+      damages++;
+    }
     // now and then somebody else changes the image between the sessions, or a session keeps nothing
     if (back_to < 0 && rnd(12) == 0) {
       const long c = cut;
@@ -284,6 +196,7 @@ int main(void) {
           anew++;
         }
         must(is_point(now, i, du_point(du, i)), "a point that the image isn't at");
+        if (i != DU_SHUTDOWN) must(du_tag(du, i) == du_point(du, i) * 7, "a point's tag");
         fits++;
       }
     // a way back?
@@ -293,7 +206,7 @@ int main(void) {
         back_id = du_point(du, p);
         back_to = p;
         if (du_go_back(du, p)) {
-          must(fails != failed, "du_go_back");
+          must(fails != failed || bad, "du_go_back");
           if (du_half_way(du)) {   // (the next session finishes it)
             du_close(du);
             sure = 0;
@@ -347,11 +260,14 @@ int main(void) {
     if (end == 0) {
       shut_now();   // (from here on it may be that one)
       du_shut_down(du);
-      if (du_point(du, DU_SHUTDOWN)) only_this_shutdown();
+      if (du_point(du, DU_SHUTDOWN)) {
+        only_this_shutdown();
+        bad = 0;
+      }
     } else if (end < 4) {
       const uint32_t id = next_id++;
       keep(id, now);
-      du_snapshot(du, id);
+      du_snapshot(du, id, id * 7);
       must(du_point(du, DU_NEWEST) == id || fails != failed, "du_snapshot");
     }
     for (int i = 0; i < DU_POINTS; i++) points[i] = du_point(du, i);
@@ -365,7 +281,7 @@ int main(void) {
   }
   printf("undotest: seed %ld fine: %lu sessions, %lu writes, %lu power cuts (%lu in a write to the image), %lu errors of the card "
          "(%lu writes refused); %lu times others' changes, %lu without a record; back to the newest %lu, the older %lu, the "
-         "shutdown %lu, %lu begun and finished later; %lu writes without a way back; %lu points compared, %lu times begun anew\n",
-         seed, sessions, writes, cuts, torn, fails, refused, foreign, unkept, backs[0], backs[1], backs[2], finished, full, fits, anew);
+         "shutdown %lu, %lu begun and finished later; %lu writes without a way back; %lu points compared, %lu times begun anew, %lu bytes gone bad\n",
+         seed, sessions, writes, cuts, torn, fails, refused, foreign, unkept, backs[0], backs[1], backs[2], finished, full, fits, anew, damages);
   return 0;
 }

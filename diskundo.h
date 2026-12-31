@@ -39,9 +39,13 @@ uint32_t du_pieces(const DiskUndo *du, int point);
  * from the image */
 int du_go_back(DiskUndo *du, int point);
 int du_half_way(const DiskUndo *du);
-/* A number of the user's, 0 in a new file */
-uint32_t du_note(const DiskUndo *du);
-int du_set_note(DiskUndo *du, uint32_t note);
+/* The number given to du_snapshot() with the point */
+uint32_t du_tag(const DiskUndo *du, int point);
+/* Up to DU_NOTES numbers (not 0) of the user's stay in the file, until it begins anew: is this one there? 0: it is now, or
+ * isn't any more; -1: it can't be written, or there are too many */
+#define DU_NOTES 8
+int du_noted(const DiskUndo *du, uint32_t note);
+int du_set_note(DiskUndo *du, uint32_t note, int on);
 
 /* The session's reads of the image; then du_before_write() before each write to it: 0; -1: the image must not be written
  * (its file can't be, and would be wrong) */
@@ -54,7 +58,7 @@ void du_synced(DiskUndo *du);
 /* The points, with the image synced: Windows was shut down (the others go); a session's end with this id (the newest one
  * becomes the older one). du_point() says if it is there: not if the card failed */
 void du_shut_down(DiskUndo *du);
-void du_snapshot(DiskUndo *du, uint32_t id);
+void du_snapshot(DiskUndo *du, uint32_t id, uint32_t tag);
 /* The session's end, with the image synced */
 void du_close(DiskUndo *du);
 /* there was none after all: du_was_closed() is the same next time */

@@ -2569,7 +2569,8 @@ int ide_set_undo(IDEIFState *s, int drive, DiskUndo *undo)
     BlockDeviceFile *bf = ide_image(s, drive);
     if (!bf || bf->mode != BF_MODE_RW || bf->start_offset)
         return -1;
-    du_reader(undo, ide_undo_read, s->drives[drive]->bs);
+    if (undo)
+        du_reader(undo, ide_undo_read, s->drives[drive]->bs);
     bf->undo = undo;
     return 0;
 }
