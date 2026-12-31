@@ -2174,8 +2174,10 @@ static int bf_write_async(BlockDevice *bs,
         break;
     case BF_MODE_RW:
 #ifdef DISK_UNDO
-        if (bf->undo)
-            du_before_write(bf->undo, sector_num, n);
+        if (bf->undo && du_before_write(bf->undo, sector_num, n)) {
+            ret = -1;
+            break;
+        }
 #endif
 #ifdef IDE_ENABLE_READ_HANDLE
         if (bf->fr) {
@@ -2554,7 +2556,12 @@ static BlockDeviceFile *ide_image(IDEIFState *s, int drive)
 
 static int ide_undo_read(void *user, uint64_t sector, uint8_t *buf, int n)
 {
-    return bf_read_async(user, sector, buf, n, NULL, NULL);
+    BlockDeviceFile *bf = ((BlockDevice *)user)->opaque;
+#ifdef IDE_ENABLE_READ_HANDLE
+    if (bf->fr)
+        return bf_read_async(user, sector, buf, n, NULL, NULL);
+#endif
+    return fseeko(bf->f, sector * SECTOR_SIZE, SEEK_SET) == 0 && fread(buf, SECTOR_SIZE, n, bf->f) == n ? 0 : -1;
 }
 
 int ide_set_undo(IDEIFState *s, int drive, DiskUndo *undo)

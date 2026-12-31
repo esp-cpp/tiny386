@@ -25,7 +25,8 @@
 
 #define MAGIC 0x4f444e55                       /* "UNDO" */
 #define RECORD_MAGIC 0x43455250
-#define FORMAT 1
+#define FORMAT 2
+#define FIRST 32                               /* pieces looked at: 1 MB */
 
 typedef struct {
 	uint32_t id;           /* 0: none */
@@ -44,6 +45,9 @@ typedef struct {
 	int64_t since;         /* since then: its time is mtime still, or a few seconds' at most after this */
 	uint32_t going_back;   /* point + 1: begun, not finished */
 	DuPoint points[DU_POINTS];
+	uint32_t synced_at;    /* records when the image was synced last, */
+	uint32_t first[FIRST]; /* and its first pieces' sums then */
+	uint32_t note;
 	uint32_t sum;          /* of all before it */
 } DuHeader;
 
@@ -56,13 +60,14 @@ typedef struct {
 struct DiskUndo {
 	DuHeader h;
 	int fd;
-	char *image;
+	char *image, *path;
 	int64_t file_size;     /* of <image>.old */
 	uint32_t pieces;
 	uint8_t *kept;         /* a bit per piece: in the file since the last point */
 	uint8_t *buf, *mem;    /* a record */
 	int was_closed;
-	int broken;            /* no way back any more (the header has no points then, if it could be written) */
+	int broken;            /* no way back any more: the header has no points, */
+	int lost;              /* or it couldn't be written: what it says is wrong once the image is */
 	uint64_t most;
 	DiskUndoRead *read;
 	void *user;
@@ -101,11 +106,19 @@ static int du_put_header(DiskUndo *du)
 	du->h.sum = du_sum(&du->h, offsetof(DuHeader, sum));
 	memset(du->buf, 0, HEADER_BYTES);
 	memcpy(du->buf, &du->h, sizeof(du->h));
-	if (du_io(du->fd, (du->h.seq & 1) * HEADER_BYTES, du->buf, HEADER_BYTES, 1) || fsync(du->fd)) {
-		du->broken = 1;
-		return -1;
+	for (int again = 0; again < 2; again++) {
+		if (again) {   /* (FatFs refuses a file that failed once, until it is opened again) */
+			if (du->fd >= 0)
+				close(du->fd);
+			du->fd = open(du->path, O_RDWR);
+		}
+		if (du->fd >= 0 && !du_io(du->fd, (du->h.seq & 1) * HEADER_BYTES, du->buf, HEADER_BYTES, 1) && !fsync(du->fd)) {
+			du->lost = 0;
+			return 0;
+		}
 	}
-	return 0;
+	du->broken = du->lost = 1;
+	return -1;
 }
 
 static int du_get_header(DiskUndo *du)
@@ -135,13 +148,38 @@ static int du_get_record(DiskUndo *du, uint32_t i, DuRecord *r)
 	       r->sum == du_sum(r, offsetof(DuRecord, sum)) && r->data_sum == du_sum(du->buf + SECTOR, PIECE_BYTES);
 }
 
-static void du_image_time(DiskUndo *du)
+/* the image's first pieces: their sums into it (to), or compared with it, but for the skipped ones: 1: as they were */
+static int du_first(DiskUndo *du, uint32_t *to, const uint32_t *with, uint32_t skip)
+{
+	int same = 1, fd = open(du->image, O_RDONLY);
+	for (uint32_t p = 0; p < FIRST; p++) {
+		const int64_t left = du->h.size - (int64_t)p * PIECE_BYTES;
+		uint32_t sum = 0;
+		if (left > 0 && !(skip >> p & 1)) {
+			memset(du->buf, 0, PIECE_BYTES);
+			sum = fd < 0 || du_io(fd, (off_t)p * PIECE_BYTES, du->buf, left < PIECE_BYTES ? left : PIECE_BYTES, 0) ? 1 :
+			      du_sum(du->buf, PIECE_BYTES) | 2;
+			if (with && (sum == 1 || sum != with[p]))
+				same = 0;
+		}
+		if (to)
+			to[p] = sum;
+	}
+	if (fd >= 0)
+		close(fd);
+	return same;
+}
+
+/* the image as it is now, synced: its time, its first pieces */
+static void du_image_now(DiskUndo *du)
 {
 	struct stat st;
 	if (stat(du->image, &st) == 0) {
 		du->h.size = st.st_size;
 		du->h.mtime = st.st_mtime;
 	}
+	du->h.synced_at = du->h.count;
+	du_first(du, du->h.first, NULL, 0);
 }
 
 /* Before a sync of the image after writes: the power may go before its new time is in the header */
@@ -167,6 +205,7 @@ static int du_ours(const DiskUndo *du, const struct stat *st)
 static void du_empty(DiskUndo *du)
 {
 	du->h.count = 0;
+	du->h.synced_at = 0;
 	du->h.epoch++;
 	du->h.going_back = 0;
 	memset(du->h.points, 0, sizeof(du->h.points));
@@ -178,6 +217,7 @@ static void du_free(DiskUndo *du)
 	if (du->fd >= 0)
 		close(du->fd);
 	free(du->image);
+	free(du->path);
 	free(du->kept);
 	free(du->mem);
 	free(du);
@@ -197,20 +237,18 @@ DiskUndo *du_open(const char *image, uint32_t random, uint64_t most)
 	du->image = malloc(strlen(image) + 1);
 	du->kept = calloc(1, du->pieces / 8 + 1);
 	du->mem = malloc(RECORD_BYTES + 127);
-	char *path = malloc(strlen(image) + 5);
-	if (!du->image || !du->kept || !du->mem || !path) {
-		free(path);
+	du->path = malloc(strlen(image) + 5);
+	if (!du->image || !du->kept || !du->mem || !du->path) {
 		du_free(du);
 		return NULL;
 	}
 	strcpy(du->image, image);
 	du->buf = (uint8_t *)(((uintptr_t)du->mem + 127) & ~(uintptr_t)127);
-	sprintf(path, "%s.old", image);
-	du->fd = open(path, O_RDWR);
+	sprintf(du->path, "%s.old", image);
+	du->fd = open(du->path, O_RDWR);
 	int is_new = du->fd < 0;
 	if (is_new)
-		du->fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0666);
-	free(path);
+		du->fd = open(du->path, O_RDWR | O_CREAT | O_TRUNC, 0666);
 	if (du->fd < 0) {
 		du_free(du);
 		return NULL;
@@ -225,20 +263,30 @@ DiskUndo *du_open(const char *image, uint32_t random, uint64_t most)
 	}
 	du->was_closed = !du->h.open;
 	/* somebody else's changes: what the file has doesn't fit the image any more */
-	if (is_new || !du_ours(du, &st)) {
+	int ours = !is_new && du_ours(du, &st);
+	if (ours) {
+		/* the records after the header was written; the pieces changed since the last sync are among those after it */
+		DuRecord r;
+		uint32_t changed = 0;
+		while (du_get_record(du, du->h.count, &r) && r.epoch == du->h.epoch)
+			du->h.count++;
+		for (uint32_t i = du->h.synced_at; i < du->h.count; i++)
+			if (du_get_record(du, i, &r) && r.piece < FIRST)
+				changed |= 1u << r.piece;
+		ours = du->h.going_back || du_first(du, NULL, du->h.first, changed);
+	}
+	du->h.size = st.st_size;
+	du->h.mtime = st.st_mtime;
+	du->h.unsure = 0;
+	if (ours) {
+		du->h.epoch++;
+	} else {
 		du_empty(du);
 		du->was_closed = 1;
 		du->h.points[DU_SHUTDOWN].id = 1;   /* (as it was found) */
-	} else {
-		/* the records after the header was written */
-		DuRecord r;
-		while (du_get_record(du, du->h.count, &r) && r.epoch == du->h.epoch)
-			du->h.count++;
-		du->h.epoch++;
+		du->h.note = 0;
+		du_image_now(du);
 	}
-	du->h.unsure = 0;
-	du->h.size = st.st_size;
-	du->h.mtime = st.st_mtime;
 	if (du->h.going_back && du_go_back(du, du->h.going_back - 1))
 		return du;   /* (du_half_way()) */
 	du->h.open = 1;
@@ -249,9 +297,46 @@ DiskUndo *du_open(const char *image, uint32_t random, uint64_t most)
 	return du;
 }
 
+int du_forget(const char *image)
+{
+	int result = -1;
+	DiskUndo *du = calloc(1, sizeof(*du));
+	if (!du)
+		return -1;
+	du->mem = malloc(HEADER_BYTES);
+	du->buf = du->mem;
+	du->path = malloc(strlen(image) + 5);
+	du->fd = -1;
+	if (du->mem && du->path) {
+		sprintf(du->path, "%s.old", image);
+		struct stat st;
+		if (stat(du->path, &st)) {
+			result = 0;   /* (none) */
+		} else if ((du->fd = open(du->path, O_RDWR)) >= 0) {
+			if (du_get_header(du) && du->h.going_back) {
+				result = 1;
+			} else {
+				memset(du->buf, 0, HEADER_BYTES);
+				result = du_io(du->fd, 0, du->buf, HEADER_BYTES, 1) || du_io(du->fd, HEADER_BYTES, du->buf, HEADER_BYTES, 1) ||
+				         fsync(du->fd) ? -1 : 0;
+			}
+		}
+	}
+	du_free(du);
+	return result;
+}
+
 int du_was_closed(const DiskUndo *du) { return du->was_closed; }
 
 int du_half_way(const DiskUndo *du) { return du->h.going_back != 0; }
+
+uint32_t du_note(const DiskUndo *du) { return du->h.note; }
+
+int du_set_note(DiskUndo *du, uint32_t note)
+{
+	du->h.note = note;
+	return du_put_header(du);
+}
 
 uint32_t du_point(const DiskUndo *du, int point) { return du->broken ? 0 : du->h.points[point].id; }
 
@@ -296,10 +381,10 @@ int du_go_back(DiskUndo *du, int point)
 		close(fd);
 		if (bad)
 			return -1;   /* (going_back: the next du_open() tries again) */
-		du_image_time(du);
 	}
 	memset(du->kept, 0, du->pieces / 8 + 1);
 	du->h.count = to.at;
+	du_image_now(du);
 	du->h.epoch++;
 	du->h.going_back = 0;
 	du->h.unsure = 0;
@@ -311,7 +396,11 @@ int du_go_back(DiskUndo *du, int point)
 		du->h.points[DU_NEWEST] = to;
 		du->h.points[DU_OLDER] = (DuPoint){ 0, 0 };
 	}
-	return du_put_header(du);
+	if (du_put_header(du)) {
+		du->h.going_back = point + 1;   /* (as the header on the card says) */
+		return -1;
+	}
+	return 0;
 }
 
 void du_reader(DiskUndo *du, DiskUndoRead *read, void *user)
@@ -320,21 +409,18 @@ void du_reader(DiskUndo *du, DiskUndoRead *read, void *user)
 	du->user = user;
 }
 
-/* the file can't take a piece: the image goes on without a way back */
+/* The file can't take a piece: no point is one any more, and it says so, before the image is written: 0 */
 static int du_give_up(DiskUndo *du)
 {
-	if (!du->broken) {
-		du_empty(du);
-		du_put_header(du);
-		du->broken = 1;
-	}
-	return -1;
+	du_empty(du);
+	du->broken = 1;
+	return du_put_header(du);
 }
 
 int du_before_write(DiskUndo *du, uint64_t sector, int n)
 {
 	if (du->broken)
-		return -1;
+		return du->lost ? du_give_up(du) : 0;
 	for (uint32_t p = sector / PIECE, last = (sector + n - 1) / PIECE; p <= last && p < du->pieces; p++) {
 		if (du->kept[p / 8] >> (p % 8) & 1)
 			continue;
@@ -388,12 +474,6 @@ void du_snapshot(DiskUndo *du, uint32_t id)
 	du_put_header(du);
 }
 
-void du_drop_snapshots(DiskUndo *du)
-{
-	du->h.points[DU_NEWEST] = du->h.points[DU_OLDER] = (DuPoint){ 0, 0 };
-	du_put_header(du);
-}
-
 void du_syncing(DiskUndo *du)
 {
 	du_unsure(du);
@@ -401,8 +481,10 @@ void du_syncing(DiskUndo *du)
 
 void du_synced(DiskUndo *du)
 {
-	du_image_time(du);   /* (for a point that begins anew as well) */
+	du_image_now(du);   /* (for a point that begins anew as well) */
 	du->h.unsure = 0;
+	/* (what changes from here on has a record from synced_at on, also a piece that has one already) */
+	memset(du->kept, 0, du->pieces / 8 + 1);
 	du_put_header(du);
 }
 
