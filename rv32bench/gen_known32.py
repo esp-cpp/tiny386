@@ -17,7 +17,7 @@ rnd = random.Random(seed)
 BASE, RES, DATA = 0x100000, 0x220000, 0x240000
 WORDS, TABLE = 0x231000, 0x232000                    # (the words and the table some loops have by address)
 STACK16, DATA16 = 0x70000, 0x60000                   # (segments of 16-bit code)
-img = bytearray(b'\xf4' * 0x40000)
+img = bytearray(b'\xf4' * 0x110000)
 pos = BASE
 I = lambda v: struct.pack('<I', v & 0xffffffff)
 H = lambda v: struct.pack('<H', v & 0xffff)
@@ -43,6 +43,7 @@ over = pos; e(b'\xe9' + I(0))
 code, names = {}, [n for n in L if n != 'FK_AM_TIMER' and (not only or n in only)]
 for i, n in enumerate(L):
     b, bits, _ = L[n]
+    if n == 'FK_SC_PIC': continue                    # (at its own address: below)
     pos = BASE + 0x2000 + 0x200 * i + rnd.randrange(64)
     code[n] = pos
     if n == 'FK_SPRITE':                             # (its ways out: 0x453c94, past the end)
@@ -54,15 +55,25 @@ for i, n in enumerate(L):
         e(bytes(b) + b'\x66\xcb')
     else: e(bytes(b) + (b'\xc3' if bits == 32 else b'\x66\xcb'))   # RET, or a far one to 32-bit code
 near = BASE + 0x7000 + rnd.randrange(0x800, 0x900)
+patched = (near | 127) + 1 + 200                   # (code that is drawn over: mov eax, ...; ret)
+pos = patched; e(b'\xb8\1\2\3\4\xc3')
 pos = near; e(b'\x40\xc3')                                        # inc eax; ret
 pos = BASE + 0x8000
 start = pos; pos = over; jmp(start); pos = start
-# paging, all in place but one page of the data: the VGA's text
-mov(EDI, 0x301000); mov(EAX, 3); mov(ECX, 4096)
+# paging, all in place but one page of the data: the VGA's text (accessed and dirty from the start: the native code may mark a page
+# as written to that the loop then leaves as it is)
+mov(EDI, 0x301000); mov(EAX, 0x63); mov(ECX, 4096)
 e(b'\x89\x07\x05\x00\x10\x00\x00\x83\xc7\x04\xe2\xf4')
 for i in range(4): st(0x300000 + 4 * i, 0x301003 + 0x1000 * i)
 VGA = DATA + 0x9000
-st(0x301000 + 4 * (VGA >> 12), 0xb8003)
+st(0x301000 + 4 * (VGA >> 12), 0xb8063)
+# SimCity's eight functions (one entry, FK_SC_PIC: 0x4856e0 to 0x486254): at their own address, where their jump tables lead
+PICS, PITCH, TOP = (0x4856e0, 0x4857b0, 0x485850, 0x4859e0, 0x485e20, 0x485ed0, 0x486060, 0x486110), 0x4cde44, 0x4cde48
+if 'FK_SC_PIC' in L:
+    b = L['FK_SC_PIC'][0]; at = 0x100000; img[at + 0x6e0:at + 0x6e0 + len(b)] = b
+    for i in range(2): st(0x301000 + 4 * (0x485 + i), (BASE + at + 0x1000 * i) | 0x63)
+for a, b in ((1, 3), (7, 0xb), (0xa, 0xd)):        # (neighbours there, but not in RAM)
+    for u, v in ((a, b), (b, a)): st(0x301000 + 4 * ((DATA >> 12) + u), DATA + 0x1000 * v | 0x63)
 mov(EAX, 0x300000); e(b'\x0f\x22\xd8\x0f\x20\xc0\x0d\x00\x00\x00\x80\x0f\x22\xc0\xeb\x00')
 # segments: 8 data 16-bit (DATA16), 0x18 stack (STACK16), 0x20 code 16-bit (BASE), 0x10 and 0x28 flat code and data as now
 GDT = 0x230000
@@ -160,9 +171,64 @@ for k in range(rounds):
         regs[ESI], regs[EDI], regs[ECX], regs[EBX], regs[EDX] = src, dst, max(n, 1), t | rnd.randrange(256), (t if rnd.random() < .9 else t + 0x100) | rnd.randrange(256)
     elif name == 'FK_SB_WAIT':
         regs[EBP] = sp + 0x40; st(sp + 0x38, rnd.choice([0, 0xfffd, 0xfffe, 0xff00, 5]) if rnd.random() < .9 else 0xf000)
+    elif name == 'FK_SC_PIC':
+        f = rnd.randrange(8); cut, flip, over = f in (2, 3, 5, 7), f in (1, 3, 6, 7), f >= 4
+        code[name] = PICS[f]
+        # rows: their length and 1, then pairs: n and what (3: no pixels, 4: pixels, which follow), 2 or more than 4 the end
+        h, w = rnd.choice([1, 3, rnd.randrange(1, 40)]), rnd.randrange(1, rnd.choice([8, 40, 400]))
+        c = rnd.random(); at = 'itself' if c < .05 else 'its page' if c < .1 else 'code' if c < .15 else ''
+        if at == 'code': h, w = min(h, 6), min(w, 40)
+        over_code = at == 'code' and rnd.random() < .6
+        pic = bytearray()
+        for y in range(h):
+            x, row = 0, bytearray()
+            while x < w and len(pic) < 0xe00:
+                n = min(rnd.choice([0, 1, 2, 3, 4, 5, rnd.randrange(30), rnd.randrange(256)]), 255, w - x)
+                what = rnd.choice([0, 3, 4, 4, 4])
+                if len(row) + 3 + n > 255: break
+                row += bytes([n, what]); x += n if what else 1
+                if what == 4: row += bytes(rnd.choice([0, 2] if at == 'itself' else [0xa1, rnd.randrange(256)]) for _ in range(n + (n & 1)))
+            pic += bytes([len(row), 1]) + row
+        if over_code: h, w, pic = 1, 4, bytearray([6, 1, 4, 4]) + bytes(rnd.randrange(256) for _ in range(4))
+        if at == 'itself': h, w = 1, rnd.randrange(8, 60); pic = bytearray([w + (w & 1) + 2, 1, w, 4]) + bytes(rnd.choice([0, 2, 0xa1]) for _ in range(w + (w & 1)))
+        pic += bytes([rnd.randrange(256), rnd.choice([2, 2, 2, 5, 255])])
+        src = DATA + rnd.choice([rnd.randrange(0x3000), 0x1000 - rnd.randrange(min(len(pic), 0x1000)), 0x1000 - rnd.randrange(300) % len(pic)])
+        if rnd.random() < .3:                                            # (a pair that ends where a page does, or nearly)
+            o, ends = 0, []
+            while o + 1 < len(pic): o += 2 + (pic[o] + (pic[o] & 1) if pic[o + 1] == 4 else 0); ends.append(o)
+            src = DATA + 0x1000 * rnd.randrange(1, 4) - min(rnd.choice(ends) - rnd.choice([0, 0, 1, 1, 2, 3]), 0xfff)
+        pitch = rnd.choice([640, 640, 600, 100, 1, 0, -100, -640, 4096, 77])
+        top = DATA + (rnd.choice([0x6000, 0x8000, 0xa000]) if pitch >= 0 else 0xc000) + rnd.randrange(0x1000)
+        if at == 'itself': top, pitch = src + 4 + rnd.randrange(-9, 9), rnd.choice([0, 1, 100])
+        if at == 'its page': top, pitch = src + len(pic) + 50 + rnd.randrange(100), rnd.choice([0, 1, 100])
+        if at == 'code': top, pitch = BASE + 0x7000 + rnd.randrange(100), rnd.choice([0, 1, 100])
+        x, y = rnd.randrange(-50, 200), rnd.randrange(4)
+        if at == 'code': x, y = rnd.randrange(-50, 50), 0
+        if at == 'itself': x = 0
+        if over_code:
+            for _ in range(3): call(patched)
+            top, pitch = patched + 1 - x - 100, 100
+        e(b'\xe8' + I(len(pic))); e(pic)                                   # call over it; pop esi: where it is
+        e(b'\x5e\xbf' + I(src) + b'\xb9' + I(len(pic)) + b'\xf3\xa4')
+        if over and not at and rnd.random() < .8:                        # (much of what is there: the background)
+            e(b'\xb0\xa1\xbf' + I(top + rnd.randrange(300)) + b'\xb9' + I(rnd.randrange(0x1800)) + b'\xf3\xaa')
+        st(PITCH, pitch); st(TOP, top)
+        # the window: left, top, right, bottom
+        l, t = x + rnd.randrange(-20, w + 2), y + rnd.randrange(-5, h + 1); r, d = l + rnd.randrange(0, w + 9), t + rnd.randrange(0, h + 9)
+        if rnd.random() < .05: l, r = rnd.randrange(-32768, 32768), rnd.randrange(-32768, 32768)
+        if rnd.random() < .1: l = x - 32768 + rnd.randrange(300)        # (16 bits turn over in the row)
+        if rnd.random() < .05: r = x - 32768 + rnd.randrange(300)
+        if not cut or over_code: l, t, r, d = -1000, -1000, 1000, 1000
+        if flip and cut and not over_code: l, r = (v if -32768 <= v < 32768 else 0 for v in (l, r))
+        t = min(t, y + h - 1)                                            # (rows above it are gone through: no more than there are)
+        for q, v in zip((0x4cde30, 0x4cde34, 0x4cde38, 0x4cde3c), (l, t, r, d)): st(q, v)
+        if rnd.random() < .2: sp = STACK - 0x1000 + rnd.randrange(0, 0x40, 4)
+        st(sp, src); st(sp + 4, x + (w if flip else 0) & 0xffff | rnd.getrandbits(16) << 16); st(sp + 8, y | rnd.getrandbits(16) << 16)
+        if not rnd.randrange(3) and not over_code: st(sp + 4, x & 0xffff)
     if bits == 32:
         for r in range(8): mov(r, sp if r == ESP else regs[r])
         call(code[name])
+        if name == 'FK_SC_PIC' and over_code: call(patched)
     else:                                            # by a far call to 16-bit code, its stack and data
         e(b'\x89\x25' + I(WORDS + 0x40))              # mov [], esp
         for r in range(8):
@@ -180,5 +246,5 @@ for k in range(rounds):
         e(b'\xc1\x05' + I(RES) + b'\x05'); e(bytes([0x01, 0x05 | r << 3]) + I(RES))   # rol [res], 5; add [res], r
 mov(ECX, 1500000); e(b'\x49\x75\xfd')                             # (the last frame: with all that went to the VGA)
 e(b'\xfa\xf4\xeb\xfd')
-assert pos < BASE + 0x40000
+assert pos < BASE + 0x100000
 open(out, 'wb').write(img)
