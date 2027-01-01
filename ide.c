@@ -2008,6 +2008,10 @@ typedef struct BlockDeviceFile {
     FILE *f;
 #ifdef IDE_ENABLE_READ_HANDLE
     FILE *fr; /* BF_MODE_RW: the reads' (NULL: f's) */
+#ifdef IDE_WRITE_BEHIND_KB
+    FILE *fo;   /* the other thread's reads, of what is to be written over (NULL: no write to this image waits) */
+    char *name; /* (NULL, or the files are opened again after an error) */
+#endif
 #ifdef IDE_DISK_CACHE_KB
     uint8_t *cache;                      /* DC_LINES lines, NULL: none */
     int32_t cache_line[DC_LINES];        /* the line in each (sector / DC_LINE), -1 none */
@@ -2058,6 +2062,148 @@ static int bf_transfer(int fd, off_t pos, uint8_t *buf, size_t size, int wr)
 }
 #endif
 
+/* IDE_WRITE_BEHIND_KB: the writes to the images wait in memory, and another thread, the platform's, puts them on the
+ * card (ide_behind_work(), called again and again), while the CPU goes on: an SD card takes 8 ms for most, 200 for some.
+ *
+ * All images' writes wait in one queue, and go to the card one by one in the order they came, each with its old pieces
+ * before it (diskundo.h); an image without fo is written at once, when the queue is empty. So the card always has what the
+ * guest had written up to some moment shortly before: if the power goes, it's as if it had gone that moment. A write that
+ * the card doesn't take stays the first in the queue, and those after it wait: the guest's next write has it tried again,
+ * and fails if it fails (ide_behind_again() and ide_behind_end() try as well).
+ *
+ * Who writes what, so that no locks are needed: a job, its bytes, the cache and fr are the CPU's thread's; but from the
+ * moment it counts in `in` until it counts in `out`, a job may only be read, by both. f, fo and the DiskUndo are the other
+ * thread's while there is one. The CPU reads what the card has, and then puts on top of it what waits; its bytes are still
+ * there if it has been written meanwhile, for only a new write takes their place. */
+#ifdef IDE_WRITE_BEHIND_KB
+#ifndef IDE_ENABLE_READ_HANDLE
+#error "IDE_WRITE_BEHIND_KB needs IDE_ENABLE_READ_HANDLE: the two threads have a file each"
+#endif
+#define WB_SECTORS (IDE_WRITE_BEHIND_KB * 2)
+#define WB_JOBS 256            /* (a power of 2) */
+_Static_assert(WB_SECTORS >= 256, "a command's sectors fit, at least when nothing else waits");
+#ifndef WB_POINT
+#define WB_POINT()             /* (a test's: the other thread may come here) */
+#endif
+static struct {
+    uint8_t *data;             /* WB_SECTORS, a ring: a job's are in one piece. NULL: no write waits */
+    void *mem;
+    struct {
+        struct BlockDeviceFile *bf;
+        uint64_t sector;
+        uint32_t n, at;        /* at: its first one in data */
+    } jobs[WB_JOBS];
+    uint32_t in, out;          /* jobs so far: the CPU's thread's; done, the other's */
+    uint32_t put;              /* data is free from here on, to the oldest job's */
+    int failed;                /* set by the other thread: the card didn't take job `out`. Cleared by either: try again */
+    int reading;               /* the CPU waits for the card: it goes first */
+    void (*wake)(void), (*nap)(void);
+} wb;
+#define WB_JOB(i) (&wb.jobs[(i) & (WB_JOBS - 1)])
+
+/* FatFs refuses a file that failed once, until it is opened again. (If it can't be, it stays as it is) */
+static void bf_again(BlockDeviceFile *bf, FILE **f, const char *mode)
+{
+    FILE *fresh = bf->name ? fopen(bf->name, mode) : NULL;
+    if (fresh) {
+        fclose(*f);
+        *f = fresh;
+    }
+}
+
+/* (the thread's own file f) size bytes at pos, in a second try if need be: 0, else -1 */
+static int bf_read_by(BlockDeviceFile *bf, FILE **f, off_t pos, uint8_t *buf, size_t size)
+{
+    if (bf_transfer(fileno(*f), pos, buf, size, 0) == 0)
+        return 0;
+    bf_again(bf, f, "rb");
+    return bf_transfer(fileno(*f), pos, buf, size, 0);
+}
+
+static uint32_t wb_get(const uint32_t *p) { WB_POINT(); return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static int wb_flag(const int *p) { WB_POINT(); return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static void wb_set(int *p, int v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); WB_POINT(); }
+
+/* a place in data for n sectors, when the first `out` jobs are done, or -1: not before one more is */
+static int wb_room(uint32_t out, uint32_t n)
+{
+    if (wb.in == out)
+        return 0;
+    if (wb.in - out == WB_JOBS)
+        return -1;
+    const uint32_t first = WB_JOB(out)->at;
+    if (wb.put > first) {
+        if (WB_SECTORS - wb.put >= n)
+            return wb.put;
+        return first >= n ? 0 : -1;
+    }
+    return first - wb.put >= n ? wb.put : -1;
+}
+
+/* until the first `to` jobs are done: 0; -1: the card doesn't take one */
+static int wb_until(uint32_t to)
+{
+    if (wb_flag(&wb.failed)) {
+        wb_set(&wb.failed, 0);
+        wb.wake();
+    }
+    while ((int32_t)(wb_get(&wb.out) - to) < 0) {
+        if (wb_flag(&wb.failed))
+            return -1;
+        wb.nap();
+    }
+    return 0;
+}
+
+/* a write that waits from now on: 0; -1: the card doesn't take those before it, and this one is none */
+static int wb_write(struct BlockDeviceFile *bf, uint64_t sector, const uint8_t *buf, uint32_t n)
+{
+    int at;
+    uint32_t out;
+    if (wb_flag(&wb.failed) && wb_until(wb_get(&wb.out) + 1))
+        return -1;
+    while (out = wb_get(&wb.out), (at = wb_room(out, n)) < 0)
+        if (wb_until(out + 1))
+            return -1;
+    memcpy(wb.data + at * SECTOR_SIZE, buf, n * SECTOR_SIZE);
+    WB_JOB(wb.in)->bf = bf;
+    WB_JOB(wb.in)->sector = sector;
+    WB_JOB(wb.in)->n = n;
+    WB_JOB(wb.in)->at = at;
+    wb.put = at + n;
+    WB_POINT();
+    __atomic_store_n(&wb.in, wb.in + 1, __ATOMIC_RELEASE);
+    WB_POINT();
+    wb.wake();
+    return 0;
+}
+#endif
+
+/* n sectors as the card has them, and what waits to be written there: 0, else -1 (IDE_ENABLE_READ_HANDLE: by fr) */
+#ifdef IDE_ENABLE_READ_HANDLE
+static int bf_card_read(BlockDeviceFile *bf, uint64_t sector, uint8_t *buf, int n)
+{
+    const off_t pos = bf->start_offset + (off_t)sector * SECTOR_SIZE;
+#ifdef IDE_WRITE_BEHIND_KB
+    if (wb.data) {
+        uint32_t i = wb_get(&wb.out);   /* (before the card is read: those done since may be on it, or not) */
+        wb_set(&wb.reading, 1);
+        const int ret = bf_read_by(bf, &bf->fr, pos, buf, n * SECTOR_SIZE);
+        wb_set(&wb.reading, 0);
+        for (; i != wb.in && ret == 0; i++) {
+            const uint64_t at = WB_JOB(i)->sector, end = at + WB_JOB(i)->n;
+            const uint64_t a = at > sector ? at : sector, b = end < sector + n ? end : sector + n;
+            if (WB_JOB(i)->bf == bf && a < b)
+                memcpy(buf + (a - sector) * SECTOR_SIZE, wb.data + (WB_JOB(i)->at + (a - at)) * SECTOR_SIZE,
+                       (b - a) * SECTOR_SIZE);
+        }
+        return ret;
+    }
+#endif
+    return bf_transfer(fileno(bf->fr), pos, buf, n * SECTOR_SIZE, 0);
+}
+#endif
+
 #ifdef IDE_DISK_CACHE_KB
 /* the cache's place for line, or -1 */
 static int dc_find(const BlockDeviceFile *bf, int32_t line)
@@ -2084,9 +2230,8 @@ static int dc_read(BlockDeviceFile *bf, uint64_t sector, uint8_t *buf, int n)
                     i = j;
             bf->cache_line[i] = -1;
             if (left < at + k ||
-                bf_transfer(fileno(bf->fr), bf->start_offset + (off_t)line * DC_LINE * SECTOR_SIZE,
-                            bf->cache + i * DC_LINE * SECTOR_SIZE,
-                            (left < DC_LINE ? left : DC_LINE) * SECTOR_SIZE, 0) < 0)
+                bf_card_read(bf, (uint64_t)line * DC_LINE, bf->cache + i * DC_LINE * SECTOR_SIZE,
+                             left < DC_LINE ? left : DC_LINE) < 0)
                 return -1;
             bf->cache_line[i] = line;
         }
@@ -2150,8 +2295,7 @@ static int bf_read_async(BlockDevice *bs,
         if (bf->cache && dc_read(bf, sector_num, buf, n) == 0)
             return 0;
 #endif
-        return bf_transfer(fileno(bf->fr), bf->start_offset + (off_t)sector_num * SECTOR_SIZE,
-                           buf, n * SECTOR_SIZE, 0);
+        return bf_card_read(bf, sector_num, buf, n);
 #endif
     } else {
         fseeko(bf->f, bf->start_offset + sector_num * SECTOR_SIZE, SEEK_SET);
@@ -2160,6 +2304,98 @@ static int bf_read_async(BlockDevice *bs,
     /* synchronous read */
     return 0;
 }
+
+/* BF_MODE_RW: n sectors into the image, what they had into its DiskUndo first: 0; -1: that can't be written, and the image
+ * isn't; -2: the image can't be */
+static int bf_card_write(BlockDeviceFile *bf, uint64_t sector_num, const uint8_t *buf, int n)
+{
+#ifdef DISK_UNDO
+    if (bf->undo && du_before_write(bf->undo, sector_num, n))
+        return -1;
+#endif
+#ifdef IDE_ENABLE_READ_HANDLE
+    if (bf->fr)
+        return bf_transfer(fileno(bf->f), bf->start_offset + (off_t)sector_num * SECTOR_SIZE,
+                           (uint8_t *)buf, n * SECTOR_SIZE, 1) ? -2 : 0;
+#endif
+    fseeko(bf->f, bf->start_offset + sector_num * SECTOR_SIZE, SEEK_SET);
+    fwrite(buf, 1, n * SECTOR_SIZE, bf->f);
+    return 0;
+}
+
+#ifdef IDE_WRITE_BEHIND_KB
+/* (the other thread's) the CPU waits for the card: after it, but not for long */
+static void wb_after_read(void)
+{
+    for (int i = 0; i < 20 && wb_flag(&wb.reading); i++)
+        wb.nap();
+}
+
+int ide_behind_work(void)
+{
+    const uint32_t i = wb.out;
+    if (!wb.data || wb_flag(&wb.failed) || i == wb_get(&wb.in))
+        return 0;
+    BlockDeviceFile *bf = WB_JOB(i)->bf;
+    wb_after_read();
+    for (int tries = 3; tries; tries--) {
+        const int ret = bf_card_write(bf, WB_JOB(i)->sector, wb.data + WB_JOB(i)->at * SECTOR_SIZE, WB_JOB(i)->n);
+        if (ret == 0) {
+            WB_POINT();
+            __atomic_store_n(&wb.out, i + 1, __ATOMIC_RELEASE);
+            return 1;
+        }
+        wb.nap();
+        if (ret == -2) {
+#ifdef DISK_UNDO
+            if (bf->undo)
+                du_syncing(bf->undo);
+#endif
+            bf_again(bf, &bf->f, "r+b");
+#ifdef DISK_UNDO
+            if (bf->undo)
+                du_reopened(bf->undo);
+#endif
+        }
+    }
+    wb_set(&wb.failed, 1);
+    return 0;
+}
+
+int ide_behind_again(void)
+{
+    if (!wb_flag(&wb.failed))
+        return 0;
+    wb_set(&wb.failed, 0);
+    return 1;
+}
+
+int ide_behind_start(void (*wake)(void), void (*nap)(void))
+{
+    memset(&wb, 0, sizeof(wb));
+    wb.wake = wake;
+    wb.nap = nap;
+    /* (at 128: whole cache lines, which the card's DMA can read itself) */
+    wb.mem = malloc(WB_SECTORS * SECTOR_SIZE + 127);
+    wb.data = wb.mem ? (uint8_t *)(((uintptr_t)wb.mem + 127) & ~(uintptr_t)127) : NULL;
+    return wb.data ? 0 : -1;
+}
+
+int ide_behind_flush(void)
+{
+    return wb.data ? wb_until(wb.in) : 0;
+}
+
+int ide_behind_end(void)
+{
+    wb.failed = 0;
+    while (ide_behind_work())
+        ;
+    free(wb.mem);
+    wb.mem = wb.data = NULL;
+    return wb.in - wb.out;
+}
+#endif
 
 static int bf_write_async(BlockDevice *bs,
                           uint64_t sector_num, const uint8_t *buf, int n,
@@ -2173,26 +2409,25 @@ static int bf_write_async(BlockDevice *bs,
         ret = -1; /* error */
         break;
     case BF_MODE_RW:
-#ifdef DISK_UNDO
-        if (bf->undo && du_before_write(bf->undo, sector_num, n)) {
+#ifdef IDE_WRITE_BEHIND_KB
+        if (wb.data && bf->fo) {
+            ret = wb_write(bf, sector_num, buf, n);
+#ifdef IDE_DISK_CACHE_KB
+            if (bf->cache && ret == 0)   /* (else nothing was written) */
+                dc_written(bf, sector_num, buf, n, 1);
+#endif
+            break;
+        }
+        if (wb.data && wb_until(wb.in)) {   /* (its turn is after those) */
             ret = -1;
             break;
         }
 #endif
-#ifdef IDE_ENABLE_READ_HANDLE
-        if (bf->fr) {
-            ret = bf_transfer(fileno(bf->f), bf->start_offset + (off_t)sector_num * SECTOR_SIZE,
-                              (uint8_t *)buf, n * SECTOR_SIZE, 1);
+        ret = bf_card_write(bf, sector_num, buf, n);
 #ifdef IDE_DISK_CACHE_KB
-            if (bf->cache)
-                dc_written(bf, sector_num, buf, n, ret == 0);
+        if (bf->cache)
+            dc_written(bf, sector_num, buf, n, ret == 0);
 #endif
-            break;
-        }
-#endif
-        fseeko(bf->f, bf->start_offset + sector_num * SECTOR_SIZE, SEEK_SET);
-        fwrite(buf, 1, n * SECTOR_SIZE, bf->f);
-        ret = 0;
         break;
     case BF_MODE_SNAPSHOT:
         {
@@ -2543,6 +2778,14 @@ int ide_attach(IDEIFState *s, int drive, const char *filename)
 #else
     BlockDevice *bs = block_device_init(filename, BF_MODE_RW);
 #endif
+#ifdef IDE_WRITE_BEHIND_KB
+    /* (only for the first disk of each interface: it's one more open file) */
+    BlockDeviceFile *bf = bs->opaque;
+    if (drive == 0 && bs->write_async == bf_write_async && bf->fr) {
+        bf->name = strdup(filename);
+        bf->fo = bf->name ? fopen(filename, "rb") : NULL;
+    }
+#endif
     s->drives[drive] = ide_hddrive_init(s, bs);
     return 0;
 }
@@ -2557,6 +2800,14 @@ static BlockDeviceFile *ide_image(IDEIFState *s, int drive)
 static int ide_undo_read(void *user, uint64_t sector, uint8_t *buf, int n)
 {
     BlockDeviceFile *bf = ((BlockDevice *)user)->opaque;
+#ifdef IDE_WRITE_BEHIND_KB
+    if (wb.data && bf->fo) {   /* (the other thread's; the cache has what is to be written, not what there was) */
+        wb_after_read();
+        const int ret = bf_read_by(bf, &bf->fo, sector * SECTOR_SIZE, buf, n * SECTOR_SIZE);
+        wb_after_read();
+        return ret;
+    }
+#endif
 #ifdef IDE_ENABLE_READ_HANDLE
     if (bf->fr)
         return bf_read_async(user, sector, buf, n, NULL, NULL);
@@ -2578,7 +2829,13 @@ int ide_set_undo(IDEIFState *s, int drive, DiskUndo *undo)
 int ide_sync(IDEIFState *s, int drive)
 {
     BlockDeviceFile *bf = ide_image(s, drive);
-    return bf && bf->f && fflush(bf->f) == 0 && fsync(fileno(bf->f)) == 0 ? 0 : -1;
+    int missing = 0;
+#ifdef IDE_WRITE_BEHIND_KB
+    for (uint32_t i = wb.out; bf && i != wb.in; i++)
+        missing |= WB_JOB(i)->bf == bf;   /* (the card didn't take it: ide_behind_end()) */
+#endif
+    /* (synced all the same: the image's time doesn't change any more then) */
+    return bf && bf->f && fflush(bf->f) == 0 && fsync(fileno(bf->f)) == 0 && !missing ? 0 : -1;
 }
 #endif
 

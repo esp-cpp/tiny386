@@ -54,3 +54,13 @@ Timings under QEMU say little about a chip: its fence.i drops QEMU's translation
 The disk image: `disktest.sh` runs ide.c's reads and writes (its read handle and cache, `IDE_ENABLE_READ_HANDLE` and
 `IDE_DISK_CACHE_KB`) against a plain copy of the image, 400,000 random ones on each of two images, some of which the
 "card" fails. It prints how many gave wrong bytes: 0.
+
+`behindtest.sh [seed] [count] [rounds]` tests the writes that wait in memory for another thread (`IDE_WRITE_BEHIND_KB`), with
+the cache and the way back: the two threads have a stack each here, and change over at random places, also in the middle of
+what they read from and write to the card. The power goes anywhere (the images must be what they were after the first n
+writes, the next one half done at most), and the card fails for a while or for good. A bench built with `IDE_WRITE_BEHIND_KB`
+gives the writes their turn some steps later; with `EXTRA=BEHIND_NOW=1` it writes each at once: both runs must end with the
+same RAM, frame and disk.
+
+`behindsmp.sh [seed] [count] [rounds]` is the same queue on two real harts (`-smp 2`, a thread of the host for each), without
+power cuts and errors: what the two do to each other's memory at any moment.
