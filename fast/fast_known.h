@@ -26,6 +26,7 @@
  * makes its block the first time.)
  * FK_SC_DC, FK_SC_DC_END: SimCity 2000 selects its picture into a device context for each building it draws, and out of it again,
  * to draw the sign that nearly none has: two thirds of the time a map takes. See fk_sc_dc().
+ * FK_SC_PIC and the seven after it: its pictures of buildings (fk_picture), most of what was left.
  */
 #ifndef FAST_KNOWN
 #define FAST_KNOWN 1
@@ -36,7 +37,8 @@
 
 enum { FK_AM_TIMER, FK_U8_S16, FK_S16_S32, FK_S16_ADD, FK_MONO2, FK_CLIP16, FK_TWICE8, FK_TWICE16, FK_ADPCM, FK_COLOR10,
        FK_COLOR4, FK_RLE_SKIP, FK_PTR_SAVE, FK_PTR_BACK, FK_PTR_DRAW, FK_SPRITE, FK_SB_WAIT,
-       FK_COPY8, FK_XLAT8, FK_COLORDIB, FK_SC_DC, FK_SC_DC_END, FK_N };
+       FK_COPY8, FK_XLAT8, FK_COLORDIB, FK_SC_DC, FK_SC_DC_END,
+       FK_SC_PIC, FK_SC_PIC_FLIP, FK_SC_PIC_CUT, FK_SC_PIC_FLIP_CUT, FK_SC_OVER, FK_SC_OVER_CUT, FK_SC_OVER_FLIP, FK_SC_OVER_FLIP_CUT, FK_N };
 /* the first 4 bytes, the hash of all len; at skip (not 0): 4 bytes of an address, any */
 static const struct { u32 first, hash; u8 len, code16, skip[2]; } fk_list[FK_N] = {
 	[FK_AM_TIMER] = { 0x00bcab8d, 0x8906966e, 32, 0, { 0, 0 } },
@@ -61,6 +63,14 @@ static const struct { u32 first, hash; u8 len, code16, skip[2]; } fk_list[FK_N] 
 	[FK_COLORDIB] = { 0x83048b66, 0xb2d8111f, 92, 1, { 0, 0 } },
 	[FK_SC_DC] = { 0x56018b53, 0xd5af9fe6, 72, 0, { 0, 0 } },
 	[FK_SC_DC_END] = { 0x748b5653, 0x1a796bab, 69, 0, { 0, 0 } },
+	[FK_SC_PIC] = { 0x488a188a, 0x2c4aeb75, 130, 0, { 0, 0 } },   /* (with their jump tables, but for SC_OVER_CUT's on the next page) */
+	[FK_SC_PIC_FLIP] = { 0x5f8a0f8a, 0x13c05d7b, 92, 0, { 0, 0 } },
+	[FK_SC_PIC_CUT] = { 0x8a004d8a, 0x097fa341, 153, 0, { 0, 0 } },
+	[FK_SC_PIC_FLIP_CUT] = { 0x588a088a, 0x6c8da829, 153, 0, { 0, 0 } },
+	[FK_SC_OVER] = { 0x5f8a0f8a, 0xe1ce1736, 100, 0, { 0, 0 } },
+	[FK_SC_OVER_CUT] = { 0x8a004d8a, 0xe8e84934, 149, 0, { 0, 0 } },
+	[FK_SC_OVER_FLIP] = { 0x588a088a, 0xabc53739, 98, 0, { 0, 0 } },
+	[FK_SC_OVER_FLIP_CUT] = { 0x588a088a, 0x382124c1, 163, 0, { 0, 0 } },
 };
 static u8 fk_code[FK_N][FK_MOST];   /* a loop's bytes, once found */
 static bool fk_have[FK_N];
@@ -565,6 +575,138 @@ static void fk_sc_dc(CPUI386 *cpu, bool end)
 	if (sq && (!*sq || (*sq >= 51 && *sq <= 200) || (*sq >= 241 && *sq <= 249))) *ecx = SC_OLD;
 }
 
+/* ---- and its pictures. They are pairs of bytes, n and what: 1 the next row; 3 n pixels to leave as they are; 4 n pixels, which follow
+ * (and a byte more, if n is odd); 0 nothing; any other the end. A loop for each way to draw them: from left to right or from right to
+ * left (FLIP); all of it or what is in a window (CUT: how far its edges are is counted down in two 16-bit registers, the rows left in the stack);
+ * any pixel, or those where the background (SC_BACK) is (OVER). Here whole pairs, until the end, the last row of a window, or anything
+ * that isn't there. (The next turn, always the loop's own, sets bl, cl and edx.) */
+#define SC_PITCH 0x4cde44u   /* from a row to the next */
+#define SC_BACK 0xa1
+static const struct { u8 src, dst, row, near, far, near_at, far_at; } fk_pics[] = {   /* registers; the edges' first values, from esp */
+	{ 0, 7, 6 }, { 7, 6, 0 }, { 5, 0, 0, 6, 7, 0x16, 0x14 }, { 0, 6, 0, 5, 7, 0x14, 0x16 },
+	{ 7, 6, 0 }, { 5, 0, 0, 6, 7, 0x16, 0x14 }, { 0, 7, 6 }, { 0, 6, 0, 5, 7, 0x14, 0x16 },
+};
+struct fk_to { uword page; u8 *host; const u8 *not[4]; };   /* the page drawn to; the pages that it must not be */
+/* n pixels at lin, which are at s: the first first, or with flip the last; false: not all */
+static inline bool fk_pixels(CPUI386 *cpu, struct fk_to *to, uword lin, const u8 *s, u32 n, bool flip, bool over)
+{
+	do {
+		if (unlikely((lin & ~0xfffu) != to->page)) {
+			u8 *const h = fk_wr(cpu, lin & ~0xfffu, 0x1000);
+			if (!h || h == to->not[0] || h == to->not[1] || h == to->not[2] || h == to->not[3]) return false;
+			to->page = lin & ~0xfffu;
+			to->host = h;
+		}
+		u8 *d = to->host + (lin & 0xfff);
+		const u32 k = fk_min(n, fk_fit(lin, 1));
+		u8 *const e = d + k;
+		if (!over && !flip) {
+			for (; d + 4 <= e; d += 4, s += 4) *(u32a *) d = *(const u32a *) s;
+			for (; d < e; d++) *d = *s++;
+		} else if (!over) {
+			const u8 *r = s + n;
+			for (; d + 4 <= e; d += 4) {
+				r -= 4;
+				const u32 a = r[3], b = r[2], c = r[1], f = r[0];
+				*(u32a *) d = a | b << 8 | c << 16 | f << 24;
+			}
+			for (; d < e; d++) *d = *--r;
+		} else {
+			for (const u8 *r = flip ? s + n - 1 : s; d < e; d++, r += flip ? -1 : 1)
+				if (*d == SC_BACK) *d = *r;
+			if (!flip) s += k;
+		}
+		lin += k;
+		n -= k;
+	} while (n);
+	return true;
+}
+static void fk_picture(CPUI386 *cpu, int what)
+{
+	const int i = what - FK_SC_PIC;
+	const bool over = what >= FK_SC_OVER, cut = over ? i & 1 : i >= 2, flip = over ? i >= 6 : i & 1;
+	u32 *const esrc = &cpu->gprx[fk_pics[i].src].r32, *const edst = &cpu->gprx[fk_pics[i].dst].r32, *const ecx = &cpu->gprx[1].r32;
+	const uword ds = cpu->seg[SEG_DS].base, ss = cpu->seg[SEG_SS].base, sp = ss + cpu->gprx[4].r32;
+	const u8 *const w = fk_rd(cpu, ds + SC_PITCH);
+	u8 *const st = !cut ? NULL : fk_fit(sp, 0x1c) ? fk_wr(cpu, sp, 0x1c) : NULL;
+	if (!w || (cut && !st)) return;
+	const u32 pitch = *(const u32a *) w;
+	u32 *const erow = cut ? (u32 *) (st + 0x18) : &cpu->gprx[fk_pics[i].row].r32;
+	uword src = (fk_pics[i].src == 5 ? ss : ds) + *esrc, dst = *edst, row = *(u32a *) erow, page = 1;
+	s16 near = 0, far = 0;
+	u16 rows = 0;
+	if (cut) {
+		near = cpu->gprx[fk_pics[i].near].r32;
+		far = cpu->gprx[fk_pics[i].far].r32;
+		rows = *(u16a *) (st + 0x12);
+	}
+	struct fk_to to = { .page = 1, .not = { (const u8 *) ((uintptr_t) w & ~0xfffu), (const u8 *) ((uintptr_t) st & ~0xfffu) } };
+	const u8 *host = NULL;
+	u32 c = *ecx;
+	const uword from = src;
+	for (int turns = 0; turns < 2000; turns++) {   /* (interrupts wait) */
+		u8 both[2 + 255];   /* (a pair that goes on in the next page) */
+		if (unlikely((src & ~0xfffu) != page)) {
+			page = src & ~0xfffu;
+			host = fk_rd(cpu, page);
+			if (!host || (to.page != 1 && host == to.host)) break;
+			to.not[2] = host;
+		}
+		const u8 *p = host + (src & 0xfff);
+		const u32 left = fk_fit(src, 1);
+		if (unlikely(left < 2 + 255) && (left < 2 || (p[1] == 4 && left < 2u + p[0]))) {
+			const u8 *const next = fk_rd(cpu, page + 0x1000);
+			if (!next || (to.page != 1 && next == to.host)) break;
+			to.not[3] = next;
+			memcpy(both, p, left);
+			memcpy(both + left, next, sizeof(both) - left);
+			p = both;
+		}
+		const u32 n = p[0], op = p[1];
+		if (op == 4) {
+			s32 a = 0, b = n;   /* (of them, those in the window) */
+			if (cut) {
+				if (near < 0xff - 0x8000 || far < 0xff - 0x8000) break;   /* (they might turn over) */
+				if (near > 0) a = near;
+				if (far < b) b = far;
+			}
+			if (a < b && !fk_pixels(cpu, &to, ds + (flip ? dst - b : dst + a), p + 2 + a, b - a, flip, over)) break;
+			near -= n;
+			far -= n;
+			dst += flip ? -n : n;
+			src += n + (n & 1);
+			if (what == FK_SC_PIC) c = (c & 0xffff0000) | (n & 2 ? p[2 + (n & ~3u) + 1] << 8 : 0);
+		} else if (op == 1) {
+			if (cut) {
+				if ((s16) (rows - 1) < 0) break;
+				rows--;
+				near = *(u16a *) (st + fk_pics[i].near_at);
+				far = *(u16a *) (st + fk_pics[i].far_at);
+			}
+			dst = row += pitch;
+			if (cut) c = flip ? pitch : row;
+		} else if (op == 3) {
+			dst += flip ? -n : n;
+			near -= n;
+			far -= n;
+			if (cut) c &= 0xffff00ff;
+			else if (what == FK_SC_PIC) c = 0;
+		} else if (op) {
+			break;
+		}
+		src += 2;
+	}
+	*esrc += src - from;
+	*edst = dst;
+	*(u32a *) erow = row;
+	*ecx = (c & ~0xffu) | (u8) *ecx;
+	if (cut) {
+		FK_LOW(&cpu->gprx[fk_pics[i].near].r32, near);
+		FK_LOW(&cpu->gprx[fk_pics[i].far].r32, far);
+		*(u16a *) (st + 0x12) = rows;
+	}
+}
+
 /* a PD_known uop: its code is at code */
 static void fast_known(CPUI386 *cpu, u32 what, const u8 *code)
 {
@@ -590,6 +732,7 @@ static void fast_known(CPUI386 *cpu, u32 what, const u8 *code)
 	case FK_XLAT8: fk_xlat8(cpu); break;
 	case FK_SC_DC: fk_sc_dc(cpu, false); break;
 	case FK_SC_DC_END: fk_sc_dc(cpu, true); break;
+	case FK_SC_PIC ... FK_SC_OVER_FLIP_CUT: fk_picture(cpu, what); break;
 	case FK_SB_WAIT: {
 		const uword lin = cpu->seg[SEG_SS].base + cpu->gprx[5].r32 - 8;
 		u8 *const p = fk_fit(lin, 4) ? fk_wr(cpu, lin, 4) : NULL;
