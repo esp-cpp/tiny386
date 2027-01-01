@@ -48,6 +48,8 @@ for i, n in enumerate(L):
     if n == 'FK_SPRITE':                             # (its ways out: 0x453c94, past the end)
         end = pos + 0x198
         e(b); img[end - BASE] = 0xc3
+    elif n == 'FK_COLORDIB':                         # (a colour that is there: 0x7d from its start)
+        e(bytes(b) + b'\x66\xcb'); img[code[n] + 0x7d - BASE:code[n] + 0x7f - BASE] = b'\x66\xcb'
     elif n == 'FK_RLE_SKIP':                         # (its other ways out are past its end too: a count of 0 with colours 0, 1, 2)
         e(bytes(b) + b'\x66\xcb')
     else: e(bytes(b) + (b'\xc3' if bits == 32 else b'\x66\xcb'))   # RET, or a far one to 32-bit code
@@ -109,7 +111,7 @@ for k in range(rounds):
         src, regs[EAX], n = place(1, 4, n)
         st(sp - 4 + 0x10, n); st(sp - 4 + 0x14, rnd.choice([0, -256, 64, -208, rnd.getrandbits(32)])); st(sp - 4 + 0x18, rnd.choice([256, 512, 192, 460, rnd.getrandbits(32)])); st(sp - 4 + 0x24, src)
         regs[ESI], regs[EBX], regs[EDI] = (rnd.randrange(-32768, 32768) for _ in range(3)); regs[EDI] = rnd.choice([16, abs(regs[EDI]), rnd.getrandbits(32)])
-    elif name in ('FK_COLOR10', 'FK_COLOR4', 'FK_RLE_SKIP'):
+    elif name in ('FK_COLOR10', 'FK_COLOR4', 'FK_COLORDIB', 'FK_RLE_SKIP'):
         n = rnd.choice([1, 2, 5, rnd.randrange(1, 300)]); si = rnd.randrange(0x2000); bp = rnd.randrange(0x200, 0xf00) & ~1; sp = bp - 0x180
         regs[EBP] = regs[EBP] & 0xffff0000 | bp
         regs[ECX] = regs[ECX] & 0xffff0000 | n
@@ -120,6 +122,12 @@ for k in range(rounds):
             for j in range(n):                       # (entries in use, one maybe the colour itself)
                 if rnd.random() < .5: e(b'\xc6\x05' + I(DATA16 + si + 4 * j + 3) + bytes([rnd.choice([0x10, 0x10, 0x30, 0x11, 0])]))
             if rnd.random() < .3: st(DATA16 + si + 4 * rnd.randrange(n), (regs[EBX] & 0xffff) | (regs[EDX] & 0xff) << 16 | 0x10 << 24)
+        elif name == 'FK_COLORDIB':
+            regs[EDX] = rnd.choice([0xffffffff, 0xffffffff, 3000, regs[EDX]])
+            for j in range(n):                       # (most entries in use, one maybe the colour itself)
+                if rnd.random() < .8: e(b'\xc6\x05' + I(DATA16 + si + 4 * j + 3) + bytes([rnd.choice([0, 0, 0, 4, 0x80])]))
+            c = regs[EBX]
+            if rnd.random() < .3: st(DATA16 + si + 4 * rnd.randrange(n), (c & 0xff) << 16 | c & 0xff00 | c >> 16 & 0xff)
         else:
             regs[ESI] = si; n = rnd.randrange(1, 900)
             e(b'\xb9' + I(n) + b'\xbf' + I(DATA16 + si) + b'\x80\x0f\x01\x83\xc7\x02\xe2\xf8')   # the counts: not 0

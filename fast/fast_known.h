@@ -10,6 +10,7 @@
  *  - Golf's rows of a scaled picture (its trees) with a depth for each pixel, and its copy of the picture behind the
  *    golfer, a byte at a time by 20 instructions;
  *  - DIBENG's copy of a picture through a table of colours.
+ * And SimCity 2000, whose every tile drawn has Windows look for the nearest colour of a palette (DIBENG's way to do it).
  *
  * pd_decode puts a PD_known uop before the uops of a block that starts such a loop (its bytes compared: length and
  * hash). It does whole turns of the loop, all but the last at most, and leaves the registers and memory as those turns
@@ -17,12 +18,14 @@
  * do (a page not in the TLB or not RAM, a line with blocks' code). So the flags and the loop's end are always theirs,
  * and doing no turn is always right. (rv32bench/gen_known32.py compares them with the loops themselves.)
  *
- * Two are no such loops. FK_SB_WAIT: the Sound Blaster driver counts to 65535 after halting the DSP; ours has halted,
+ * Some are no such loops. FK_SB_WAIT: the Sound Blaster driver counts to 65535 after halting the DSP; ours has halted,
  * so it counts from 65534. FK_AM_TIMER: AudioMan asks for a timer every 25 ms, to see whether a piece of its sound
  * (50 ms, 500 ms of them queued) was played. Each time costs Windows two switches between threads, a few thousand
  * instructions all over its memory. Here it gets 100 ms: it then fills two pieces a time (it does up to three). A sound
  * that starts doesn't wait for it: AudioMan mixes it into the pieces queued at once. (That code runs once: pd_get
  * makes its block the first time.)
+ * FK_SC_DC, FK_SC_DC_END: SimCity 2000 selects its picture into a device context for each building it draws, and out of it again,
+ * to draw the sign that nearly none has: two thirds of the time a map takes. See fk_sc_dc().
  */
 #ifndef FAST_KNOWN
 #define FAST_KNOWN 1
@@ -33,7 +36,7 @@
 
 enum { FK_AM_TIMER, FK_U8_S16, FK_S16_S32, FK_S16_ADD, FK_MONO2, FK_CLIP16, FK_TWICE8, FK_TWICE16, FK_ADPCM, FK_COLOR10,
        FK_COLOR4, FK_RLE_SKIP, FK_PTR_SAVE, FK_PTR_BACK, FK_PTR_DRAW, FK_SPRITE, FK_SB_WAIT,
-       FK_COPY8, FK_XLAT8, FK_N };
+       FK_COPY8, FK_XLAT8, FK_COLORDIB, FK_SC_DC, FK_SC_DC_END, FK_N };
 /* the first 4 bytes, the hash of all len; at skip (not 0): 4 bytes of an address, any */
 static const struct { u32 first, hash; u8 len, code16, skip[2]; } fk_list[FK_N] = {
 	[FK_AM_TIMER] = { 0x00bcab8d, 0x8906966e, 32, 0, { 0, 0 } },
@@ -55,6 +58,9 @@ static const struct { u32 first, hash; u8 len, code16, skip[2]; } fk_list[FK_N] 
 	[FK_SB_WAIT] = { 0x81f845ff, 0x1616eacf, 12, 0, { 0, 0 } },
 	[FK_COPY8] = { 0x8be845ff, 0x99440187, 56, 0, { 0, 0 } },
 	[FK_XLAT8] = { 0x8a068b65, 0x5470e16f, 67, 0, { 0, 0 } },
+	[FK_COLORDIB] = { 0x83048b66, 0xb2d8111f, 92, 1, { 0, 0 } },
+	[FK_SC_DC] = { 0x56018b53, 0xd5af9fe6, 72, 0, { 0, 0 } },
+	[FK_SC_DC_END] = { 0x748b5653, 0x1a796bab, 69, 0, { 0, 0 } },
 };
 static u8 fk_code[FK_N][FK_MOST];   /* a loop's bytes, once found */
 static bool fk_have[FK_N];
@@ -320,6 +326,42 @@ static void fk_color4(CPUI386 *cpu)
 	FK_LOW(ecx, n - i);
 }
 
+/* DIBENG's: entries of 4 at ds:si (blue, green, red; not in use with bit 31), the colour in ebx (red, green, blue); the least
+ * sum in edx, its cx in ecx's upper half */
+static void fk_colordib(CPUI386 *cpu)
+{
+	FK_REGS;
+	const u16 n = *ecx, si = *esi;
+	const uword lin = ds + si;
+	u32 k = fk_min((u16) (n - 1), fk_fit(lin, 4));
+	k = fk_min(k, (0x10000u - si) / 4);
+	if (!k) return;
+	const u32a *const s = (const u32a *) fk_rd(cpu, lin);
+	if (!s) return;
+	const int r = *ebx & 0xff, g = *ebx >> 8 & 0xff, b = *ebx >> 16 & 0xff;
+	u32 best = *edx, at = *ecx >> 16, a = *eax, i;
+	for (i = 0; i < k; i++) {
+		const u32 v = s[i];
+		if ((s32) v < 0) {   /* (not in use) */
+			a = v;
+			continue;
+		}
+		const u32 last = fk_square(v & 0xff, b), sum = fk_square(v >> 16 & 0xff, r) + fk_square(v >> 8 & 0xff, g) + last;
+		if (!sum) break;     /* (the loop ends there: its own turn) */
+		a = last;
+		*ebp = v;
+		*edi = sum;
+		if (sum < best) {
+			best = sum;
+			at = (u16) (n - i);
+		}
+	}
+	*eax = a;
+	*edx = best;
+	FK_LOW(esi, si + 4 * i);
+	*ecx = at << 16 | (u16) (n - i);
+}
+
 /* ---- a run-length encoded picture (ds:esi: a count and a colour a pair), to its next escape (a count of 0): the pixels
  * passed go to the word at bp - 0x98 */
 static void fk_rle_skip(CPUI386 *cpu)
@@ -495,6 +537,34 @@ static void fk_xlat8(CPUI386 *cpu)
 	*ecx -= k;
 }
 
+/* ---- SimCity 2000 (the Windows 95 version of the Special Edition), before its picture's "get a DC" and "release the DC" (this in
+ * ecx: a bitmap first). Both leave the bitmap as it is if there's none (0), and then the word at 0x4ea040, the bitmap that was in
+ * the DC before, stays 0: it is 0 whenever no DC is out. So with ecx there, both do nothing in Windows. That's right when
+ * nothing is drawn meanwhile: what a square has (a byte: map[x][y]) is looked at by the caller only after it got the DC, and
+ * 0, 51 to 200 (a building's statistics) and 241 to 249 draw nothing. */
+#define SC_OLD 0x4ea040u      /* the bitmap that was in the DC; 0: no DC is out */
+#define SC_CALLER 0x44d9bdu   /* where the function that draws signs goes on with its DC */
+static void fk_sc_dc(CPUI386 *cpu, bool end)
+{
+	FK_REGS;
+	const u8 *const old = fk_rd(cpu, ds + SC_OLD);
+	if (!old || *(const u32a *) old) return;
+	if (end) {   /* (none was selected) */
+		*ecx = SC_OLD;
+		return;
+	}
+	const uword sp = ss + cpu->gprx[4].r32;
+	const u8 *const st = fk_fit(sp, 0x50) ? fk_rd(cpu, sp) : NULL;
+	if (!st || *(const u32a *) st != SC_CALLER) return;
+	/* (its next code, for certain: mov edx, [eax * 4 + the columns]; movsx ecx, di; mov bl, [edx + ecx]) */
+	const u8 *const code = fk_rd(cpu, cpu->seg[SEG_CS].base + SC_CALLER + 0x1f);
+	if (!code || *(const u32a *) code != 0x0085148b || *(const u32a *) (code + 4) != 0x0f004ca6) return;
+	const uword lc = ds + 0x4ca600 + 4 * (sword) (s16) *(const u16a *) (st + 0x48);
+	const u8 *const col = fk_fit(lc, 4) ? fk_rd(cpu, lc) : NULL;
+	const u8 *const sq = col ? fk_rd(cpu, ds + *(const u32a *) col + (sword) (s16) *(const u16a *) (st + 0x4c)) : NULL;
+	if (sq && (!*sq || (*sq >= 51 && *sq <= 200) || (*sq >= 241 && *sq <= 249))) *ecx = SC_OLD;
+}
+
 /* a PD_known uop: its code is at code */
 static void fast_known(CPUI386 *cpu, u32 what, const u8 *code)
 {
@@ -510,6 +580,7 @@ static void fast_known(CPUI386 *cpu, u32 what, const u8 *code)
 	case FK_ADPCM: fk_adpcm(cpu, code); break;
 	case FK_COLOR10: fk_color10(cpu); break;
 	case FK_COLOR4: fk_color4(cpu); break;
+	case FK_COLORDIB: fk_colordib(cpu); break;
 	case FK_RLE_SKIP: fk_rle_skip(cpu); break;
 	case FK_PTR_SAVE: fk_ptr_copy(cpu, true); break;
 	case FK_PTR_BACK: fk_ptr_copy(cpu, false); break;
@@ -517,6 +588,8 @@ static void fast_known(CPUI386 *cpu, u32 what, const u8 *code)
 	case FK_SPRITE: fk_sprite(cpu, code); break;
 	case FK_COPY8: fk_copy8(cpu); break;
 	case FK_XLAT8: fk_xlat8(cpu); break;
+	case FK_SC_DC: fk_sc_dc(cpu, false); break;
+	case FK_SC_DC_END: fk_sc_dc(cpu, true); break;
 	case FK_SB_WAIT: {
 		const uword lin = cpu->seg[SEG_SS].base + cpu->gprx[5].r32 - 8;
 		u8 *const p = fk_fit(lin, 4) ? fk_wr(cpu, lin, 4) : NULL;
