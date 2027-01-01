@@ -141,6 +141,23 @@ static int drawn;
 static void redraw(void *o, int x, int y, int w, int h) { drawn++; }
 
 
+#ifdef IDE_WRITE_BEHIND_KB
+/* The disks' writes: there's no other thread here, so each gets its turn some steps later, or when the CPU waits for it */
+#include "ide.h"
+static unsigned long behind_writes, behind_naps;
+static int behind_now;   /* EXTRA=BEHIND_NOW=1: or at once, as without IDE_WRITE_BEHIND_KB */
+static void behind_wake(void) { if (behind_now && ide_behind_work()) behind_writes++; }
+static void behind_nap(void)
+{
+  static int busy;   /* (the other one's nap: it tries again what the image's file refused) */
+  if (busy) { printf("bench: a write that fails\n"); exit(1); }
+  busy = 1;
+  behind_naps++;
+  if (ide_behind_work()) behind_writes++;
+  busy = 0;
+}
+#endif
+
 int main(void) {
   char ini[256], dump[256];
   long millions = 0;
@@ -175,11 +192,23 @@ int main(void) {
   long snap_at = getenv_long("SNAP_AT", 0) * 1000;
   if (getenv_long("SNAP_LOAD", 0)) snap(1);
 #endif
+#ifdef IDE_WRITE_BEHIND_KB
+  if (ide_behind_start(behind_wake, behind_nap)) printf("bench: no memory for the disks' writes\n");
+  uint32_t turn = 1;
+  behind_now = getenv_long("BEHIND_NOW", 0);
+#endif
   while (cpui386_get_cycle(pc->cpu) < target && pc->shutdown_state != 8) {
     const long before = cpui386_get_cycle(pc->cpu);
+#ifdef IDE_WRITE_BEHIND_KB
+    turn = turn * 1103515245 + 12345;
+    if ((turn >> 16) % 256 == 0 && ide_behind_work()) behind_writes++;
+#endif
 #ifdef PC_SNAPSHOT
     if (snap_at && before >= snap_at) {
       snap_at = 0;
+#ifdef IDE_WRITE_BEHIND_KB
+      ide_behind_flush();
+#endif
       snap(0);
       if (getenv_long("SNAP_STOP", 0)) return 0;
     }
@@ -206,6 +235,10 @@ int main(void) {
              ram_hash(trace_ram));
     }
   }
+#ifdef IDE_WRITE_BEHIND_KB
+  printf("bench: %lu writes behind the CPU, the CPU waited for %lu", behind_writes, behind_naps);
+  printf(", %d missing\n", ide_behind_end());
+#endif
   const double secs = host_seconds() - t0;
   const long n = cpui386_get_cycle(pc->cpu);
   printf("bench: done: %ld instructions in %.2f s (%.2f M/s under QEMU); %d frames\n", n, secs,

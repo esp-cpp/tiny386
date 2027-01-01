@@ -676,6 +676,16 @@ void du_synced(DiskUndo *du)
 	du_put_header(du);
 }
 
+void du_reopened(DiskUndo *du)
+{
+	struct stat st;
+	if (stat(du->image, &st) == 0) {
+		du->h.mtime = st.st_mtime;
+		du->h.unsure = 0;
+		du_put_header(du);
+	}
+}
+
 static void du_end(DiskUndo *du, int is_open)
 {
 	if (!du->h.going_back) {
@@ -686,6 +696,8 @@ static void du_end(DiskUndo *du, int is_open)
 }
 
 void du_close(DiskUndo *du) { du_end(du, 0); }
+
+void du_cut_off(DiskUndo *du) { du_end(du, 1); }
 
 void du_leave(DiskUndo *du) { du_end(du, !du->was_closed); }
 #endif

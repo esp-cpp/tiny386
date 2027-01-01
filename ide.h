@@ -38,6 +38,21 @@ int ide_set_undo(IDEIFState *s, int drive, struct DiskUndo *undo);
 /* its image's writes are on the card, its file's time is the last one's: 0 */
 int ide_sync(IDEIFState *s, int drive);
 
+/* IDE_WRITE_BEHIND_KB: the writes to the hard disks' images wait in memory (that many KB), and another thread puts them on
+ * the card, in their order; if the power goes, the last ones are missing. Before the machine runs: 0, or -1: no memory, and
+ * each is written at once. wake() is called when a write waits, nap() sleeps a millisecond or so; both by either thread */
+int ide_behind_start(void (*wake)(void), void (*nap)(void));
+/* The other thread's, again and again: one write that waits. 0: none does, or the card doesn't take it */
+int ide_behind_work(void);
+/* The other thread's, a second or so after a 0, when nothing woke it: 1: the card didn't take a write, and it's tried again
+ * from now on (the guest may not write again for long) */
+int ide_behind_again(void);
+/* The CPU's thread: until none waits: 0; -1: the card doesn't take one (it still waits) */
+int ide_behind_flush(void);
+/* When neither thread runs any more, before the images are synced or closed: the rest; each write is written at once from then
+ * on. How many the card didn't take (ide_sync() fails for their images) */
+int ide_behind_end(void);
+
 void ide_data_writew(void *opaque, uint32_t val);
 uint32_t ide_data_readw(void *opaque);
 

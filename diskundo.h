@@ -62,12 +62,16 @@ int du_before_write(DiskUndo *du, uint64_t sector, int n);
 /* Before the image is synced or closed after writes, and after: its time changes, by us */
 void du_syncing(DiskUndo *du);
 void du_synced(DiskUndo *du);
+/* In place of du_synced(), when it was only closed and opened again, in the middle of a session: its time alone is another */
+void du_reopened(DiskUndo *du);
 /* The points, with the image synced: Windows was shut down (the others go), a session's end (the newest one
  * becomes the older one). du_point() says if it is there: not if the card failed */
 void du_shut_down(DiskUndo *du, uint32_t id);
 void du_snapshot(DiskUndo *du, uint32_t id, uint32_t tag);
 /* The session's end, with the image synced */
 void du_close(DiskUndo *du);
+/* or it was cut off: not all that was written is in the image */
+void du_cut_off(DiskUndo *du);
 /* there was none after all: du_was_closed() is the same next time */
 void du_leave(DiskUndo *du);
 
